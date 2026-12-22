@@ -1,0 +1,44 @@
+# Env
+.env
+.env.local
+*.env.local
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+*.db
+*.sqlite3
+
+# Node / Next
+node_modules/
+.next/
+out/
+dist/
+.turbo/
+npm-debug.log*
+yarn-error.log*
+*.tsbuildinfo
+
+# Storage / runtime
+storage/
+uploads/
+generated/
+logs/
+.chroma/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+
+# Backups and test artifacts
+backups/
+test-results/
+playwright-report/

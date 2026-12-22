@@ -1,0 +1,134 @@
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-smartwork}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-smartwork}
+      POSTGRES_DB: ${POSTGRES_DB:-smartwork}
+    ports: []
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-smartwork} -d ${POSTGRES_DB:-smartwork}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports: []
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  ollama:
+    image: ollama/ollama:latest
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    profiles: ["ai"]
+
+  backend:
+    build:
+      context: ./backend
+    environment:
+      ENVIRONMENT: development
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-smartwork}:${POSTGRES_PASSWORD:-smartwork}@db:5432/${POSTGRES_DB:-smartwork}
+      REDIS_URL: redis://redis:6379/0
+      SECRET_KEY: ${SECRET_KEY:-change-me-to-a-long-random-secret}
+      CORS_ORIGINS: "*"
+      OLLAMA_HOST: http://ollama:11434
+      STORAGE_DIR: /data/storage
+      DOCUMENT_PROCESSING_MODE: ${DOCUMENT_PROCESSING_MODE:-celery}
+      EMBEDDINGS_ENABLED: ${EMBEDDINGS_ENABLED:-true}
+      LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+      LLM_MODEL: ${LLM_MODEL:-mistral}
+      RAG_TOP_K: ${RAG_TOP_K:-6}
+      RAG_MIN_RESULTS: ${RAG_MIN_RESULTS:-1}
+    ports:
+      - "59123:8000"
+    volumes:
+      - storage_data:/data/storage
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: >
+      sh -c "alembic upgrade head &&
+             uvicorn app.main:app --host 0.0.0.0 --port 8000"
+
+  worker:
+    build:
+      context: ./backend
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-smartwork}:${POSTGRES_PASSWORD:-smartwork}@db:5432/${POSTGRES_DB:-smartwork}
+      REDIS_URL: redis://redis:6379/0
+      SECRET_KEY: ${SECRET_KEY:-change-me-to-a-long-random-secret}
+      OLLAMA_HOST: http://ollama:11434
+      STORAGE_DIR: /data/storage
+      DOCUMENT_PROCESSING_MODE: ${DOCUMENT_PROCESSING_MODE:-celery}
+      EMBEDDINGS_ENABLED: ${EMBEDDINGS_ENABLED:-true}
+      LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+      LLM_MODEL: ${LLM_MODEL:-mistral}
+      RAG_TOP_K: ${RAG_TOP_K:-6}
+      RAG_MIN_RESULTS: ${RAG_MIN_RESULTS:-1}
+    volumes:
+      - storage_data:/data/storage
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: >
+      celery -A app.workers.celery_app.celery_app worker --loglevel=info
+
+  beat:
+    build:
+      context: ./backend
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-smartwork}:${POSTGRES_PASSWORD:-smartwork}@db:5432/${POSTGRES_DB:-smartwork}
+      REDIS_URL: redis://redis:6379/0
+      SECRET_KEY: ${SECRET_KEY:-change-me-to-a-long-random-secret}
+      OLLAMA_HOST: http://ollama:11434
+      STORAGE_DIR: /data/storage
+      DOCUMENT_PROCESSING_MODE: ${DOCUMENT_PROCESSING_MODE:-celery}
+      EMBEDDINGS_ENABLED: ${EMBEDDINGS_ENABLED:-true}
+      LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+      LLM_MODEL: ${LLM_MODEL:-mistral}
+      RAG_TOP_K: ${RAG_TOP_K:-6}
+      RAG_MIN_RESULTS: ${RAG_MIN_RESULTS:-1}
+    volumes:
+      - beat_data:/data/celerybeat
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: >
+      celery -A app.workers.celery_app.celery_app beat --loglevel=info
+      --schedule=/data/celerybeat/celerybeat-schedule
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:59123
+    ports:
+      - "59124:3000"
+    environment:
+      NEXT_PUBLIC_API_URL: http://localhost:59123
+    depends_on:
+      - backend
+
+volumes:
+  pg_data:
+  redis_data:
+  ollama_data:
+  storage_data:
+  beat_data:
