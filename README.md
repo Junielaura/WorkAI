@@ -159,4 +159,4 @@ Variables principales (détail dans `.env.example`) :
 - Toute route sensible dépend d'une permission serveur.
 - L'IA n'invente pas : réponses sourcées, abstention explicite, livrables validés par un humain.
 - Les valeurs numériques de référence proviennent de calculs déterministes, jamais du LLM.
-- Aucun secret dans le dépôt.
+- Aucun secret dans le dépôt.# WorkAI
