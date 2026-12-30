@@ -290,7 +290,9 @@ def upload_photo(
     user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
 ) -> ResumeOut:
-    resume = service.get_resume(db, user_id=user.id, resume_id=resume_id)
+    resume = service.get_resume(
+        db, user_id=user.id, resume_id=resume_id, allow_collaborator=True, write=True
+    )
     service.save_photo(db, resume, file)
     return service.resume_out(resume)
 
@@ -301,7 +303,9 @@ def remove_photo(
     user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
 ) -> ResumeOut:
-    resume = service.get_resume(db, user_id=user.id, resume_id=resume_id)
+    resume = service.get_resume(
+        db, user_id=user.id, resume_id=resume_id, allow_collaborator=True, write=True
+    )
     service.delete_photo(db, resume)
     return service.resume_out(resume)
 
@@ -359,7 +363,7 @@ def list_versions(
     user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
 ) -> list[ResumeVersionSummary]:
-    service.get_resume(db, user_id=user.id, resume_id=resume_id)
+    service.get_resume(db, user_id=user.id, resume_id=resume_id, allow_collaborator=True)
     return [
         service.version_summary(version)
         for version in service.list_versions(db, resume_id)
@@ -377,13 +381,15 @@ def create_version(
     user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
 ) -> ResumeVersionOut:
-    resume = service.get_resume(db, user_id=user.id, resume_id=resume_id)
+    resume = service.get_resume(
+        db, user_id=user.id, resume_id=resume_id, write=True
+    )
     version = service.create_version(
         db,
         resume=resume,
         user_id=user.id,
         label=payload.label,
-        source="manual",
+        source=payload.source,
     )
     return service.version_out(version)
 
@@ -397,7 +403,7 @@ def read_version(
     user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
 ) -> ResumeVersionOut:
-    service.get_resume(db, user_id=user.id, resume_id=resume_id)
+    service.get_resume(db, user_id=user.id, resume_id=resume_id, allow_collaborator=True)
     version = service.get_version(db, resume_id=resume_id, version_id=version_id)
     return service.version_out(version)
 
@@ -412,7 +418,9 @@ def restore_version(
     user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
 ) -> ResumeOut:
-    resume = service.get_resume(db, user_id=user.id, resume_id=resume_id)
+    resume = service.get_resume(
+        db, user_id=user.id, resume_id=resume_id, write=True
+    )
     version = service.get_version(db, resume_id=resume_id, version_id=version_id)
     service.restore_version(db, resume=resume, version=version, user_id=user.id)
     return service.resume_out(resume)
@@ -428,7 +436,7 @@ def delete_version(
     user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
 ) -> Response:
-    service.get_resume(db, user_id=user.id, resume_id=resume_id)
+    service.get_resume(db, user_id=user.id, resume_id=resume_id, write=True)
     version = service.get_version(db, resume_id=resume_id, version_id=version_id)
     service.delete_version(db, version)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -613,8 +621,18 @@ def import_resume(
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / f"import{extension}"
         path.write_bytes(data)
-        blocks = extract_blocks(path, extension)
-        photo = extract_photo(path, extension)
+        try:
+            blocks = extract_blocks(path, extension)
+        except UnsupportedMediaTypeError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - extraction failure
+            raise AppError(
+                "Impossible d'extraire le contenu du fichier."
+            ) from exc
+        try:
+            photo = extract_photo(path, extension)
+        except Exception:  # noqa: BLE001 - photo is optional for import
+            photo = None
     result = parse_resume(blocks)
     if not result.warnings and not any(block.text.strip() for block in blocks):
         result.warnings.append(

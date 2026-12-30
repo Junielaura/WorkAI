@@ -17,12 +17,21 @@ class PublicSandboxRequest(BaseModel):
 
 
 class PredictionOut(BaseModel):
+    id: uuid.UUID | None = None
+    values: list[float] = Field(default_factory=list)
+    horizon: int = 3
     forecast: list[float]
     slope: float
     intercept: float
     r2: float
     trend: Literal["up", "down", "flat"]
-    anomaly_indices: list[int]
+    anomaly_indices: list[int] = Field(default_factory=list)
+    created_at: datetime | None = None
+
+
+class PredictionList(BaseModel):
+    items: list[PredictionOut]
+    total: int
 
 
 class SandboxOut(BaseModel):

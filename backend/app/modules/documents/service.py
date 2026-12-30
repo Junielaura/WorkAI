@@ -10,9 +10,11 @@ from sqlalchemy import cast, delete, func, or_, select
 from sqlalchemy.orm import Session
 from starlette.datastructures import UploadFile
 
+from app.ai import guards
 from app.ai.embeddings import embed_query, embed_texts
 from app.core.config import settings
-from app.core.errors import AppError, ConflictError, NotFoundError
+from app.core.errors import AppError, ConflictError, NotFoundError, QuotaExceededError
+from app.modules.billing import credits as credits_service
 from app.modules.documents.models import (
     Collection,
     Document,
@@ -152,8 +154,11 @@ def create_document(
     collection_id: uuid.UUID | None = None,
     process: bool = True,
 ) -> Document:
+    from app.modules.billing import quotas
+
     if collection_id is not None:
         get_collection(db, organization_id, collection_id)
+    quotas.check_quota(db, organization_id, "documents", 1)
 
     document_id = uuid.uuid4()
     version_id = uuid.uuid4()
@@ -163,6 +168,13 @@ def create_document(
         document_id=document_id,
         version_id=version_id,
     )
+    try:
+        quotas.check_quota(
+            db, organization_id, "storage_bytes", stored.size_bytes
+        )
+    except Exception:
+        delete_file(stored.storage_key)
+        raise
     source_filename = Path(upload.filename or f"document{stored.extension}").name
     clean_title = (title or Path(source_filename).stem).strip()[:255] or "Document"
 
@@ -206,6 +218,8 @@ def add_version(
     upload: UploadFile,
     process: bool = True,
 ) -> Document:
+    from app.modules.billing import quotas
+
     current_max = db.execute(
         select(func.max(DocumentVersion.version_number)).where(
             DocumentVersion.document_id == document.id
@@ -218,6 +232,16 @@ def add_version(
         document_id=document.id,
         version_id=version_id,
     )
+    try:
+        quotas.check_quota(
+            db,
+            document.organization_id,
+            "storage_bytes",
+            stored.size_bytes,
+        )
+    except Exception:
+        delete_file(stored.storage_key)
+        raise
     version = DocumentVersion(
         id=version_id,
         document_id=document.id,
@@ -288,6 +312,55 @@ def process_version_by_ids(
 
 
 def process_version(db: Session, document: Document, version: DocumentVersion) -> None:
+    try:
+        with guards.document_processing_slot(str(document.organization_id)):
+            _process_version(db, document, version)
+    except Exception as exc:  # noqa: BLE001 - concurrency guard reports a failed job
+        from app.core.errors import ConcurrencyLimitError
+
+        if isinstance(exc, ConcurrencyLimitError):
+            _mark_failed(db, document, version, exc)
+            return
+        raise
+
+
+def _estimate_ocr_pages(path: Path, extension: str) -> int:
+    if extension == ".pdf":
+        try:
+            import fitz
+
+            with fitz.open(str(path)) as document:
+                return len(document)
+        except Exception:  # noqa: BLE001 - extraction will report corrupt files
+            return 0
+    if extension in {".png", ".jpg", ".jpeg"}:
+        return 1
+    return 0
+
+
+def _processing_cost_eur(ocr_pages: int = 0) -> float:
+    return (
+        settings.PROCESSING_COST_PER_DOCUMENT_EUR
+        + max(ocr_pages, 0) * settings.OCR_COST_PER_PAGE_EUR
+    )
+
+
+def _count_ocr_pages(blocks: list[Any]) -> int:
+    return len(
+        {
+            block.page_number
+            for block in blocks
+            if getattr(block, "from_ocr", False)
+            and block.page_number is not None
+        }
+    ) + sum(
+        1
+        for block in blocks
+        if getattr(block, "from_ocr", False) and block.page_number is None
+    )
+
+
+def _process_version(db: Session, document: Document, version: DocumentVersion) -> None:
     document.status = "validating"
     version.status = "validating"
     document.error_message = None
@@ -295,8 +368,30 @@ def process_version(db: Session, document: Document, version: DocumentVersion) -
 
     try:
         path = resolve_path(version.storage_key)
+    except Exception as exc:  # noqa: BLE001 - surfaced on the document
+        _mark_failed(db, document, version, exc)
+        return
+
+    meta = {"document_id": str(document.id), "version_id": str(version.id)}
+    estimated_ocr_pages = _estimate_ocr_pages(path, document.extension)
+    try:
+        reservation = credits_service.reserve_usage_credits(
+            db,
+            organization_id=document.organization_id,
+            cost_eur=_processing_cost_eur(estimated_ocr_pages),
+            operation="documents.process",
+            provider="internal",
+            model="pipeline",
+            metadata=meta,
+        )
+    except QuotaExceededError as exc:
+        _mark_failed(db, document, version, exc)
+        return
+
+    try:
         blocks = extract_blocks(path, document.extension)
     except Exception as exc:  # noqa: BLE001 - surfaced on the document
+        credits_service.release_llm_reservation(db, reservation)
         _mark_failed(db, document, version, exc)
         return
 
@@ -317,7 +412,14 @@ def process_version(db: Session, document: Document, version: DocumentVersion) -
             )
 
     if not entries:
+        credits_service.release_llm_reservation(db, reservation)
         _mark_failed(db, document, version, AppError("No extractable text found"))
+        return
+
+    try:
+        _settle_processing_usage(db, document, version, blocks, reservation)
+    except QuotaExceededError as exc:
+        _mark_failed(db, document, version, exc)
         return
 
     raw_text = "\n".join(entry["content"] for entry in entries)
@@ -375,6 +477,60 @@ def process_version(db: Session, document: Document, version: DocumentVersion) -
     version.processed_at = now
     db.flush()
 
+
+def _settle_processing_usage(
+    db: Session,
+    document: Document,
+    version: DocumentVersion,
+    blocks: list[Any],
+    reservation: Any,
+) -> None:
+    ocr_pages = _count_ocr_pages(blocks)
+    ocr_cost = ocr_pages * settings.OCR_COST_PER_PAGE_EUR
+    processing_cost = settings.PROCESSING_COST_PER_DOCUMENT_EUR
+    meta = {"document_id": str(document.id), "version_id": str(version.id)}
+    settled_credits = credits_service.settle_llm_reservation(
+        db,
+        reservation,
+        actual_cost_eur=ocr_cost + processing_cost,
+        reason="documents.process",
+        user_id=version.created_by,
+        meta=meta,
+        kind="processing_charge",
+    )
+    ocr_credits = (
+        min(credits_service.credits_for_cost(ocr_cost), settled_credits)
+        if ocr_pages > 0
+        else 0
+    )
+    processing_credits = max(settled_credits - ocr_credits, 0)
+    if ocr_pages > 0:
+        credits_service.record_usage_event(
+            db,
+            organization_id=document.organization_id,
+            user_id=version.created_by,
+            operation="documents.ocr",
+            category="ocr",
+            provider="local",
+            model="tesseract",
+            quantity=ocr_pages,
+            unit="pages",
+            cost_eur=ocr_cost,
+            credits_charged=ocr_credits,
+        )
+    credits_service.record_usage_event(
+        db,
+        organization_id=document.organization_id,
+        user_id=version.created_by,
+        operation="documents.process",
+        category="processing",
+        provider="internal",
+        model="pipeline",
+        quantity=1,
+        unit="documents",
+        cost_eur=processing_cost,
+        credits_charged=processing_credits,
+    )
 
 def update_classification(
     db: Session, document: Document, *, document_type: str

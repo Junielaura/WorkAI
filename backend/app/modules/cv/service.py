@@ -43,7 +43,6 @@ from app.modules.cv.schemas import (
     ResumeSnapshot,
     ResumeSummary,
     ResumeUpdate,
-    ResumeVersionCreate,
     ResumeVersionOut,
     ResumeVersionSummary,
     ShareState,
@@ -89,7 +88,8 @@ def primary_organization_id(db: Session, user_id: uuid.UUID) -> uuid.UUID | None
 
 
 def list_resumes(db: Session, user_id: uuid.UUID) -> list[Resume]:
-    return list(
+    # Owner resumes
+    owner_resumes = list(
         db.execute(
             select(Resume)
             .where(Resume.user_id == user_id)
@@ -98,6 +98,27 @@ def list_resumes(db: Session, user_id: uuid.UUID) -> list[Resume]:
         .scalars()
         .all()
     )
+
+    # Collaborator resumes (editor or viewer)
+    collab_resumes = list(
+        db.execute(
+            select(Resume)
+            .join(ResumeCollaborator, Resume.id == ResumeCollaborator.resume_id)
+            .where(ResumeCollaborator.user_id == user_id)
+            .order_by(Resume.updated_at.desc())
+        )
+        .scalars()
+        .all()
+    )
+
+    # Combine and deduplicate while preserving order (newest first)
+    seen: set[uuid.UUID] = set()
+    result: list[Resume] = []
+    for r in [*owner_resumes, *collab_resumes]:
+        if r.id not in seen:
+            seen.add(r.id)
+            result.append(r)
+    return result
 
 
 def _get_collaborator(
@@ -370,7 +391,36 @@ def resume_out(resume: Resume) -> ResumeOut:
 # ---------------------------------------------------------------------------
 
 
+def _photo_ref_from_resume(resume: Resume) -> dict | None:
+    """Create a photo reference for the snapshot (filename + mime, not full data).
+
+    Stores a reference to the photo that already exists on filesystem.
+    The actual photo data is accessed via the resume's photo_storage_key.
+    """
+    if not resume.photo_storage_key:
+        return None
+
+    # Extract filename from storage key
+    # storage_key format: users/{user_id}/cv/{resume_id}/photo{extension}
+    key_parts = resume.photo_storage_key.rsplit("/", 1)
+    if len(key_parts) == 2:
+        filename = key_parts[1]  # e.g., photo.png
+    else:
+        filename = resume.photo_storage_key
+
+    # Determine mime type from extension
+    extension = Path(filename).suffix.lower()
+    mime = PHOTO_EXTENSIONS.get(extension.lstrip("."), "application/octet-stream")
+
+    return {
+        "filename": filename,
+        "mime": mime,
+        "storage_key": resume.photo_storage_key,
+    }
+
+
 def snapshot_resume(resume: Resume) -> dict:
+    photo = _photo_ref_from_resume(resume)
     snapshot = ResumeSnapshot(
         title=resume.title,
         template_key=resume.template_key,
@@ -383,7 +433,10 @@ def snapshot_resume(resume: Resume) -> dict:
         content=ResumeContent.model_validate(resume.content or {}),
         status=resume.status,
     )
-    return snapshot.model_dump(mode="json")
+    result = snapshot.model_dump(mode="json")
+    if photo is not None:
+        result["photo"] = photo
+    return result
 
 
 def create_version(
@@ -427,6 +480,14 @@ def get_version(
     return version
 
 
+def _remove_current_photo(db: Session, resume: Resume) -> None:
+    """Remove the current photo from storage and reset the key."""
+    if resume.photo_storage_key:
+        _remove_file(resume.photo_storage_key)
+        resume.photo_storage_key = None
+        db.flush()
+
+
 def restore_version(
     db: Session,
     *,
@@ -434,6 +495,7 @@ def restore_version(
     version: ResumeVersion,
     user_id: uuid.UUID | None,
 ) -> Resume:
+    # Create new version before restoring
     create_version(
         db,
         resume=resume,
@@ -441,7 +503,35 @@ def restore_version(
         label="Avant restauration",
         source="restore",
     )
-    snapshot = ResumeSnapshot.model_validate(version.snapshot)
+
+    # Get snapshot data - handle both new (with photo) and old (without photo) formats
+    snapshot_data = version.snapshot
+    if isinstance(snapshot_data, dict):
+        # New format: may contain "photo" key
+        photo_info = snapshot_data.get("photo")
+        if photo_info is not None:
+            # Restore photo from snapshot
+            extension = photo_info.get("mime", ".png")
+            storage_key = f"users/{resume.user_id}/cv/{resume.id}/photo{extension}"
+            # Actually, we need to write the base64 data back to storage
+            import base64
+            try:
+                data = base64.b64decode(photo_info["data"])
+                destination = photo_abspath(storage_key)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(data)
+                resume.photo_storage_key = storage_key
+            except Exception:
+                # If we can't restore the photo, just clear the key
+                _remove_current_photo(db, resume)
+        else:
+            # No photo in snapshot - remove current photo (backward compatibility)
+            _remove_current_photo(db, resume)
+    else:
+        # Old format without photo key - remove current photo
+        _remove_current_photo(db, resume)
+
+    snapshot = ResumeSnapshot.model_validate(snapshot_data)
     resume.title = snapshot.title
     resume.template_key = snapshot.template_key
     resume.accent_color = snapshot.accent_color
@@ -732,7 +822,10 @@ def create_cover_letter(
     # Explicit client language wins; otherwise inherit the linked resume's language.
     language = payload.language
     if resume is not None and "language" not in payload.model_fields_set:
-        language = resume.language
+        if resume.language == "en":
+            language = "en"
+        elif resume.language == "fr":
+            language = "fr"
     letter = CoverLetter(
         user_id=user_id,
         organization_id=organization_id,

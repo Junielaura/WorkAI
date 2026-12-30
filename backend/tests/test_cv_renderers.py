@@ -1,3 +1,4 @@
+import base64
 import io
 
 import pymupdf
@@ -23,6 +24,10 @@ KW = dict(
     font_size=10,
     line_spacing=1.15,
     language="fr",
+)
+
+PNG_PHOTO = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAFElEQVR4nGNUTX7NgA0wYRUdtBIAJUMBgy4eB/0AAAAASUVORK5CYII="
 )
 
 
@@ -195,3 +200,53 @@ def test_pdf_sidebar_hidden_section_absent():
     assert "PYTHONX" not in text
     assert "RIGUEURX" not in text
     assert "COMPÉTENCES" not in text
+
+
+def test_chrono_pdf_includes_photo_at_top_right(tmp_path):
+    photo = tmp_path / "photo.png"
+    photo.write_bytes(PNG_PHOTO)
+    content = sample(basics=Basics(first_name="Camille", last_name="Martin"))
+
+    data = render_pdf(content, **{**KW, "template_key": "chrono", "photo_path": photo})
+    page = pymupdf.open(stream=data, filetype="pdf")[0]
+    images = page.get_image_info()
+
+    assert images
+    bbox = images[0]["bbox"]
+    assert bbox[0] > page.rect.width / 2
+    assert bbox[1] < page.rect.height / 3
+
+
+def test_chrono_docx_places_photo_in_right_header_cell(tmp_path):
+    photo = tmp_path / "photo.png"
+    photo.write_bytes(PNG_PHOTO)
+    content = sample(
+        basics=Basics(
+            first_name="Camille",
+            last_name="Martin",
+            email="camille@example.com",
+        )
+    )
+
+    data = render_docx(content, **{**KW, "template_key": "chrono", "photo_path": photo})
+    document = Document(io.BytesIO(data))
+
+    assert document.tables
+    left, right = document.tables[0].rows[0].cells
+    assert "Camille Martin" in left.text
+    assert "camille@example.com" in left.text
+    assert right._tc.xpath(".//w:drawing")
+    assert len(document.inline_shapes) == 1
+
+
+def test_docx_omits_photo_when_template_does_not_support_it(tmp_path):
+    photo = tmp_path / "photo.png"
+    photo.write_bytes(PNG_PHOTO)
+
+    data = render_docx(
+        sample(),
+        **{**KW, "template_key": "simple", "photo_path": photo},
+    )
+    document = Document(io.BytesIO(data))
+
+    assert not document.inline_shapes

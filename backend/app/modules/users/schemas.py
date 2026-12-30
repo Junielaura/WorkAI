@@ -12,6 +12,7 @@ class UserOut(BaseModel):
     full_name: str | None
     is_active: bool
     is_superuser: bool
+    is_platform_admin: bool
     created_at: datetime
 
 

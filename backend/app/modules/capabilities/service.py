@@ -8,56 +8,6 @@ from app.core.errors import NotFoundError
 from app.modules.audit.models import AuditLog
 from app.modules.capabilities.models import Connector, KnowledgeArticle
 
-MARKETPLACE: tuple[dict[str, Any], ...] = (
-    {
-        "id": "monthly-committee",
-        "name": "Comité mensuel",
-        "description": "Crée la tâche de préparation et notifie l'équipe.",
-        "category": "Gouvernance",
-        "steps": [
-            {
-                "type": "create_task",
-                "config": {"title": "Compiler les KPI du mois", "priority": "high"},
-            },
-            {
-                "type": "notification",
-                "config": {
-                    "title": "Comité mensuel prêt",
-                    "body": "Les éléments du comité ont été préparés.",
-                },
-            },
-        ],
-    },
-    {
-        "id": "invoice-review",
-        "name": "Revue des factures",
-        "description": "Crée une tâche de contrôle des factures fournisseurs.",
-        "category": "Finance",
-        "steps": [
-            {
-                "type": "create_task",
-                "config": {"title": "Contrôler les factures du mois", "priority": "medium"},
-            }
-        ],
-    },
-    {
-        "id": "weekly-digest",
-        "name": "Digest hebdomadaire",
-        "description": "Envoie un rappel pour préparer le rapport hebdomadaire.",
-        "category": "Reporting",
-        "steps": [
-            {
-                "type": "notification",
-                "config": {
-                    "title": "Rapport hebdomadaire",
-                    "body": "Pensez à générer et valider le rapport de la semaine.",
-                },
-            }
-        ],
-    },
-)
-
-
 def get_article(
     db: Session, *, organization_id: uuid.UUID, article_id: uuid.UUID
 ) -> KnowledgeArticle:

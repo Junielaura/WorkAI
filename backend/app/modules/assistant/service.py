@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
+from app.ai import guards
 from app.ai.llm import ChatMessage, LLMResult, get_llm_provider
 from app.core.config import settings
 from app.core.errors import NotFoundError
@@ -15,6 +16,7 @@ from app.modules.assistant.models import (
     Message,
     MessageSource,
 )
+from app.modules.billing import credits as credits_service
 from app.modules.documents import service as documents_service
 
 logger = logging.getLogger(__name__)
@@ -38,6 +40,15 @@ UNCITED_MESSAGE = (
 _CITATION_RE = re.compile(r"\[(\d+)\]")
 _HISTORY_LIMIT = 6
 _HISTORY_MESSAGE_CHARS = 500
+
+
+def _provider_for(task: str):
+    try:
+        return get_llm_provider(task)
+    except TypeError as exc:
+        if "positional argument" in str(exc) or "takes" in str(exc):
+            return get_llm_provider()
+        raise
 
 
 def create_conversation(
@@ -163,23 +174,63 @@ def answer_question(
 
     history = _recent_history(db, conversation.id, exclude_id=user_message.id)
     messages, context = _build_prompt(clean_question, results, history)
-    try:
-        result = get_llm_provider().chat(messages, context=context)
-    except Exception as exc:  # noqa: BLE001 - report unavailability honestly
-        logger.warning("LLM call failed: %s", exc)
-        assistant_message = Message(
-            conversation_id=conversation.id,
-            organization_id=conversation.organization_id,
-            role="assistant",
-            content=(
-                "Le service d'IA est momentanément indisponible. "
-                "Vos sources restent consultables ; réessayez plus tard."
-            ),
-            abstained=True,
+    organization_id = conversation.organization_id
+    guards.enforce_ai_rate_limit(str(organization_id), operation="assistant.chat")
+    provider = _provider_for("assistant.chat")
+    cache_key = guards.build_cache_key(
+        "assistant.chat",
+        str(organization_id),
+        provider.name,
+        provider.model,
+        [(message.role, message.content) for message in messages],
+        context,
+    )
+    reservation = None
+    cached = guards.cache_get(cache_key)
+    if cached is not None:
+        result = LLMResult(**cached, cached=True)
+    else:
+        prompt_tokens_est = sum(len(message.content) for message in messages) // 4
+        reservation = credits_service.reserve_llm_credits(
+            db,
+            organization_id=organization_id,
+            user_id=user_id,
+            operation="assistant.chat",
+            provider=provider.name,
+            model=provider.model,
+            prompt_tokens_est=prompt_tokens_est,
+            max_tokens=settings.LLM_MAX_TOKENS,
         )
-        db.add(assistant_message)
-        db.flush()
-        return user_message, assistant_message
+        try:
+            with guards.ai_task_slot(str(organization_id)):
+                result = provider.chat(messages, context=context)
+        except Exception as exc:  # noqa: BLE001 - report unavailability honestly
+            credits_service.release_llm_reservation(db, reservation)
+            logger.warning("LLM call failed: %s", exc)
+            assistant_message = Message(
+                conversation_id=conversation.id,
+                organization_id=conversation.organization_id,
+                role="assistant",
+                content=(
+                    "Le service d'IA est momentanément indisponible. "
+                    "Vos sources restent consultables ; réessayez plus tard."
+                ),
+                abstained=True,
+            )
+            db.add(assistant_message)
+            db.flush()
+            return user_message, assistant_message
+        guards.cache_set(
+            cache_key,
+            {
+                "text": result.text,
+                "provider": result.provider,
+                "model": result.model,
+                "prompt_tokens": result.prompt_tokens,
+                "completion_tokens": result.completion_tokens,
+                "latency_ms": result.latency_ms,
+            },
+        )
 
     cited = _has_valid_citation(result.text, len(results))
     assistant_message = Message(
@@ -219,6 +270,7 @@ def answer_question(
         user_id=user_id,
         operation="assistant.chat",
         result=result,
+        reservation=reservation,
     )
     db.flush()
     return user_message, assistant_message
@@ -231,7 +283,31 @@ def record_usage(
     user_id: uuid.UUID | None,
     operation: str,
     result: LLMResult,
+    reservation: credits_service.LlmReservation | None = None,
 ) -> AiUsageEvent:
+    cost_eur = result.cost_estimate
+    if reservation is not None:
+        credits_charged = credits_service.settle_llm_reservation(
+            db,
+            reservation,
+            actual_cost_eur=cost_eur,
+            reason=operation,
+            user_id=user_id,
+            meta={"provider": result.provider, "model": result.model},
+        )
+    else:
+        credits_charged = credits_service.credits_for_cost(cost_eur)
+        if credits_charged > 0:
+            credits_service.charge_credits(
+                db,
+                organization_id=organization_id,
+                amount=credits_charged,
+                reason=operation,
+                kind="llm_charge",
+                user_id=user_id,
+                cost_eur=cost_eur,
+                meta={"provider": result.provider, "model": result.model},
+            )
     event = AiUsageEvent(
         organization_id=organization_id,
         user_id=user_id,
@@ -241,13 +317,17 @@ def record_usage(
         prompt_tokens=result.prompt_tokens,
         completion_tokens=result.completion_tokens,
         total_tokens=result.total_tokens,
-        cost_estimate=result.cost_estimate,
+        cost_estimate=cost_eur,
         latency_ms=result.latency_ms,
+        category="llm",
+        quantity=result.total_tokens,
+        unit="tokens",
+        credits_charged=credits_charged,
         created_at=datetime.now(UTC),
     )
     db.add(event)
+    db.flush()
     return event
-
 
 def usage_summary(db: Session, organization_id: uuid.UUID) -> dict[str, object]:
     now = datetime.now(UTC)

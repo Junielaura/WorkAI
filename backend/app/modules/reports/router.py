@@ -35,10 +35,19 @@ def public_list_reports(
     return []
 
 
+def _report_create_context(
+    ctx: Annotated[OrgContext, Depends(require_permission(Permission.REPORT_WRITE))],
+) -> OrgContext:
+    from app.modules.billing import quotas
+
+    quotas.check_quota(ctx.db, ctx.organization.id, "reports", 1)
+    return ctx
+
+
 @router.post("", response_model=ReportDetail, status_code=status.HTTP_201_CREATED)
 def create_report(
     payload: ReportCreate,
-    ctx: Annotated[OrgContext, Depends(require_permission(Permission.REPORT_WRITE))],
+    ctx: Annotated[OrgContext, Depends(_report_create_context)],
 ) -> ReportDetail:
     report = service.create_report(
         ctx.db,

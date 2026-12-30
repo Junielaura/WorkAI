@@ -1,10 +1,10 @@
 "use client";
 
-import { Loader2, Plug, Trash2 } from "lucide-react";
+import { Loader2, Play, Plug, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
 import { Alert, Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, Label, Skeleton } from "@/components/ui";
-import { ApiError, api, type Connector } from "@/lib/api";
+import { ApiError, api, type Connector, type ConnectorTestResult } from "@/lib/api";
 
 export default function ConnectorsPage() {
   const [connectors, setConnectors] = useState<Connector[] | null>(null);
@@ -12,6 +12,8 @@ export default function ConnectorsPage() {
   const [kind, setKind] = useState("webhook");
   const [config, setConfig] = useState('{\n  "url": "https://example.com/hook"\n}');
   const [busy, setBusy] = useState(false);
+  const [testing, setTesting] = useState<string | null>(null);
+  const [testResults, setTestResults] = useState<Record<string, ConnectorTestResult>>({});
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
@@ -76,13 +78,26 @@ export default function ConnectorsPage() {
     }
   }
 
+  async function test(connector: Connector) {
+    setTesting(connector.id);
+    setError(null);
+    try {
+      const result = await api.testConnector(connector.id);
+      setTestResults((current) => ({ ...current, [connector.id]: result }));
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Test du connecteur impossible.");
+    } finally {
+      setTesting(null);
+    }
+  }
+
   return (
     <div className="mx-auto max-w-5xl space-y-6">
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">Connecteurs</h1>
         <p className="mt-1 text-sm text-muted">
-          Déclarez vos points d&apos;intégration (webhook, HTTP, CSV, manuel). Les appels sortants
-          restent désactivés tant qu&apos;un connecteur n&apos;est pas validé par votre équipe.
+          Déclarez vos points d&apos;intégration. Les connecteurs HTTP et webhook actifs peuvent être
+          testés à la demande; aucun appel automatique n&apos;est lancé.
         </p>
       </div>
 
@@ -162,6 +177,17 @@ export default function ConnectorsPage() {
                   </p>
                 </div>
                 <div className="flex gap-1">
+                  {connector.status === "active" && ["http", "webhook"].includes(connector.kind) ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={busy || testing === connector.id}
+                      onClick={() => void test(connector)}
+                    >
+                      {testing === connector.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
+                      Tester
+                    </Button>
+                  ) : null}
                   <Button size="sm" variant="secondary" disabled={busy} onClick={() => void toggle(connector)}>
                     {connector.status === "active" ? "Désactiver" : "Activer"}
                   </Button>
@@ -169,6 +195,20 @@ export default function ConnectorsPage() {
                     <Trash2 className="h-4 w-4" />
                   </Button>
                 </div>
+                {testResults[connector.id] ? (
+                  <div className="w-full rounded-lg border border-border/70 bg-background/70 p-3 text-xs">
+                    <p className={testResults[connector.id].ok ? "font-medium text-teal" : "font-medium text-danger"}>
+                      {testResults[connector.id].ok ? "Test réussi" : "Test échoué"}
+                    </p>
+                    {testResults[connector.id].error ? (
+                      <p className="mt-1 text-muted">{testResults[connector.id].error}</p>
+                    ) : (
+                      <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap break-words text-muted">
+                        {JSON.stringify(testResults[connector.id].result, null, 2)}
+                      </pre>
+                    )}
+                  </div>
+                ) : null}
               </CardContent>
             </Card>
           ))

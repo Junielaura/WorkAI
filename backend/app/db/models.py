@@ -4,8 +4,12 @@ from app.modules.assistant.models import AiUsageEvent, Conversation, Message, Me
 from app.modules.audit.models import AuditLog
 from app.modules.auth.models import RefreshToken
 from app.modules.billing.models import (
+    CreditPack,
     CreditTransaction,
     CreditWallet,
+    Invoice,
+    Payment,
+    PaymentWebhookEvent,
     Plan,
     PlanFeature,
     Subscription,
@@ -26,6 +30,7 @@ from app.modules.deliverables.models import (
     DeliverableVersion,
 )
 from app.modules.documents.models import Collection, Document, DocumentChunk, DocumentVersion
+from app.modules.marketplace.models import MarketplaceInstallation, MarketplaceListing
 from app.modules.notifications.models import Notification
 from app.modules.organizations.models import Membership, Organization
 from app.modules.reports.models import Report, ReportRun
@@ -40,6 +45,7 @@ __all__ = [
     "Connector",
     "Conversation",
     "CoverLetter",
+    "CreditPack",
     "CreditTransaction",
     "CreditWallet",
     "Dashboard",
@@ -51,7 +57,10 @@ __all__ = [
     "Document",
     "DocumentChunk",
     "DocumentVersion",
+    "Invoice",
     "KnowledgeArticle",
+    "MarketplaceInstallation",
+    "MarketplaceListing",
     "Membership",
     "Message",
     "MessageSource",
@@ -59,6 +68,8 @@ __all__ = [
     "MissionStep",
     "Notification",
     "Organization",
+    "Payment",
+    "PaymentWebhookEvent",
     "Plan",
     "PlanFeature",
     "RefreshToken",

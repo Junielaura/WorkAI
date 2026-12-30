@@ -6,12 +6,18 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from app.ai import guards
 from app.ai.llm import ChatMessage, get_llm_provider
+from app.core.config import settings
 from app.core.errors import AppError, ServiceUnavailableError
 from app.modules.assistant.service import record_usage
+from app.modules.billing import credits as credits_service
 from app.modules.cv import ai_guard
-from app.modules.cv.rich_text import rich_text_to_plain_text
 from app.modules.cv import service as cv_service
+from app.modules.cv.rich_text import (
+    apply_plain_text_to_rich_text,
+    rich_text_to_plain_text,
+)
 from app.modules.cv.schemas import (
     AiSuggestRequest,
     AiSuggestResponse,
@@ -154,6 +160,47 @@ def _parse_variants(text: str) -> list[str]:
     return cleaned[:3]
 
 
+def _provider_for(task: str):
+    try:
+        return get_llm_provider(task)
+    except TypeError as exc:
+        if "positional argument" in str(exc) or "takes" in str(exc):
+            return get_llm_provider()
+        raise
+
+
+def _guard_key(organization_id: uuid.UUID | None, user_id: uuid.UUID) -> str:
+    return str(organization_id) if organization_id is not None else f"user:{user_id}"
+
+
+def _reserve_llm(
+    db: Session,
+    *,
+    organization_id: uuid.UUID | None,
+    user_id: uuid.UUID,
+    operation: str,
+    provider: Any,
+    messages: list[ChatMessage],
+    max_tokens: int | None = None,
+):
+    guards.enforce_ai_rate_limit(
+        _guard_key(organization_id, user_id), operation=operation
+    )
+    if organization_id is None:
+        return None
+    prompt_tokens_est = sum(len(message.content) for message in messages) // 4
+    return credits_service.reserve_llm_credits(
+        db,
+        organization_id=organization_id,
+        user_id=user_id,
+        operation=operation,
+        provider=provider.name,
+        model=provider.model,
+        prompt_tokens_est=prompt_tokens_est,
+        max_tokens=max_tokens if max_tokens is not None else settings.LLM_MAX_TOKENS,
+    )
+
+
 def suggest(db: Session, user: User, payload: AiSuggestRequest) -> AiSuggestResponse:
     current_text = rich_text_to_plain_text(payload.current_text)
     context: dict[str, Any] = _plain_values(dict(payload.context or {}))
@@ -182,13 +229,27 @@ def suggest(db: Session, user: User, payload: AiSuggestRequest) -> AiSuggestResp
     ]
 
     max_tokens = 1500 if payload.kind == "cover_letter" else None
+    organization_id = cv_service.primary_organization_id(db, user.id)
+    operation = f"cv.suggest.{payload.kind}"
+    provider = _provider_for(operation)
+    reservation = _reserve_llm(
+        db,
+        organization_id=organization_id,
+        user_id=user.id,
+        operation=operation,
+        provider=provider,
+        messages=messages,
+        max_tokens=max_tokens,
+    )
     try:
-        provider = get_llm_provider()
-        if payload.kind == "experience_full":
-            result = provider.chat(messages, max_tokens=max_tokens, json_mode=True)
-        else:
-            result = provider.chat(messages, max_tokens=max_tokens)
+        with guards.ai_task_slot(_guard_key(organization_id, user.id)):
+            if payload.kind == "experience_full":
+                result = provider.chat(messages, max_tokens=max_tokens, json_mode=True)
+            else:
+                result = provider.chat(messages, max_tokens=max_tokens)
     except Exception:
+        if reservation is not None:
+            credits_service.release_llm_reservation(db, reservation)
         logger.exception("CV AI suggest provider failure (kind=%s)", payload.kind)
         raise ServiceUnavailableError(_UNAVAILABLE_MESSAGE) from None
 
@@ -237,14 +298,14 @@ def suggest(db: Session, user: User, payload: AiSuggestRequest) -> AiSuggestResp
 
     # Metering réutilisé (assistant) ; AiUsageEvent.organization_id est NOT NULL,
     # donc on saute l'enregistrement si l'utilisateur n'a aucune organisation.
-    organization_id = cv_service.primary_organization_id(db, user.id)
     if organization_id is not None:
         record_usage(
             db,
             organization_id=organization_id,
             user_id=user.id,
-            operation=f"cv.suggest.{payload.kind}",
+            operation=operation,
             result=result,
+            reservation=reservation,
         )
         db.flush()
 
@@ -338,6 +399,12 @@ def _list(data: Any, key: str) -> list[Any]:
     return []
 
 
+def _apply_rich_change(original: str, before: str, after: str) -> str:
+    if after == before:
+        return original
+    return apply_plain_text_to_rich_text(original, after)
+
+
 def _merge_translation(content: ResumeContent, translated: dict[str, Any]) -> ResumeContent:
     merged = content.model_copy(deep=True)
 
@@ -346,30 +413,43 @@ def _merge_translation(content: ResumeContent, translated: dict[str, Any]) -> Re
         merged.basics.headline = headline
     summary = _text(translated, "summary")
     if summary:
-        merged.summary = summary
+        merged.summary = apply_plain_text_to_rich_text(content.summary, summary)
 
-    for experience, item in zip(merged.experiences, _list(translated, "experiences"), strict=False):
+    for experience_index, (experience, item) in enumerate(
+        zip(merged.experiences, _list(translated, "experiences"), strict=False)
+    ):
         title = _text(item, "title")
         if title:
             experience.title = title
         description = _text(item, "description")
         if description:
-            experience.description = description
+            experience.description = apply_plain_text_to_rich_text(
+                content.experiences[experience_index].description,
+                description,
+            )
         for index, achievement in enumerate(_list(item, "achievements")):
             if (
                 index < len(experience.achievements)
                 and isinstance(achievement, str)
                 and achievement.strip()
             ):
-                experience.achievements[index] = achievement.strip()
+                experience.achievements[index] = apply_plain_text_to_rich_text(
+                    content.experiences[experience_index].achievements[index],
+                    achievement.strip(),
+                )
 
-    for education, item in zip(merged.education, _list(translated, "education"), strict=False):
+    for education_index, (education, item) in enumerate(
+        zip(merged.education, _list(translated, "education"), strict=False)
+    ):
         degree = _text(item, "degree")
         if degree:
             education.degree = degree
         description = _text(item, "description")
         if description:
-            education.description = description
+            education.description = apply_plain_text_to_rich_text(
+                content.education[education_index].description,
+                description,
+            )
 
     for index, quality in enumerate(_list(translated, "qualities")):
         if index < len(merged.qualities) and isinstance(quality, str) and quality.strip():
@@ -379,13 +459,15 @@ def _merge_translation(content: ResumeContent, translated: dict[str, Any]) -> Re
         if isinstance(name, str) and name.strip():
             interest.name = name.strip()
 
-    for section, item in zip(
-        merged.custom_sections, _list(translated, "custom_sections"), strict=False
+    for section_index, (section, item) in enumerate(
+        zip(merged.custom_sections, _list(translated, "custom_sections"), strict=False)
     ):
         title = _text(item, "title")
         if title:
             section.title = title
-        for sub_item, translated_item in zip(section.items, _list(item, "items"), strict=False):
+        for item_index, (sub_item, translated_item) in enumerate(
+            zip(section.items, _list(item, "items"), strict=False)
+        ):
             sub_title = _text(translated_item, "title")
             if sub_title:
                 sub_item.title = sub_title
@@ -394,7 +476,10 @@ def _merge_translation(content: ResumeContent, translated: dict[str, Any]) -> Re
                 sub_item.subtitle = subtitle
             sub_description = _text(translated_item, "description")
             if sub_description:
-                sub_item.description = sub_description
+                original_item = content.custom_sections[section_index].items[item_index]
+                sub_item.description = apply_plain_text_to_rich_text(
+                    original_item.description, sub_description
+                )
 
     return merged
 
@@ -424,9 +509,23 @@ def translate(
         ),
     ]
 
+    organization_id = cv_service.primary_organization_id(db, user.id)
+    provider = _provider_for("cv.translate")
+    reservation = _reserve_llm(
+        db,
+        organization_id=organization_id,
+        user_id=user.id,
+        operation="cv.translate",
+        provider=provider,
+        messages=messages,
+        max_tokens=4000,
+    )
     try:
-        result = get_llm_provider().chat(messages, json_mode=True, max_tokens=4000)
+        with guards.ai_task_slot(_guard_key(organization_id, user.id)):
+            result = provider.chat(messages, json_mode=True, max_tokens=4000)
     except Exception:
+        if reservation is not None:
+            credits_service.release_llm_reservation(db, reservation)
         logger.exception("CV translation provider failure")
         raise ServiceUnavailableError(_UNAVAILABLE_MESSAGE) from None
 
@@ -440,7 +539,6 @@ def translate(
 
     merged = _merge_translation(content, translated)
 
-    organization_id = cv_service.primary_organization_id(db, user.id)
     if organization_id is not None:
         record_usage(
             db,
@@ -448,6 +546,7 @@ def translate(
             user_id=user.id,
             operation="cv.translate",
             result=result,
+            reservation=reservation,
         )
         db.flush()
 
@@ -543,6 +642,8 @@ def rewrite(
     resume = cv_service.get_resume(db, user_id=user.id, resume_id=resume_id)
     content = ResumeContent.model_validate(resume.content or {})
     view = _rewrite_view(content, payload.sections)
+    if payload.sections is not None and not view:
+        raise AppError("Aucune section de CV valide à réécrire.")
     job_description = payload.job_description.strip() or resume.job_description or ""
     language_name = "anglais" if resume.language == "en" else "français"
     system = (
@@ -565,9 +666,23 @@ def rewrite(
         ),
     ]
 
+    organization_id = cv_service.primary_organization_id(db, user.id)
+    provider = _provider_for("cv.rewrite")
+    reservation = _reserve_llm(
+        db,
+        organization_id=organization_id,
+        user_id=user.id,
+        operation="cv.rewrite",
+        provider=provider,
+        messages=messages,
+        max_tokens=4000,
+    )
     try:
-        result = get_llm_provider().chat(messages, json_mode=True, max_tokens=4000)
+        with guards.ai_task_slot(_guard_key(organization_id, user.id)):
+            result = provider.chat(messages, json_mode=True, max_tokens=4000)
     except Exception:
+        if reservation is not None:
+            credits_service.release_llm_reservation(db, reservation)
         logger.exception("CV rewrite provider failure")
         raise ServiceUnavailableError(_UNAVAILABLE_MESSAGE) from None
 
@@ -602,16 +717,17 @@ def rewrite(
 
     summary_after = _text(rewritten, "summary")
     if "summary" in view and summary_after is not None:
-        merged.summary = _grounded_change(
+        before = view["summary"]
+        resolved = _grounded_change(
             warnings,
             changes,
             field="summary",
             label="Résumé",
-            before=view["summary"],
+            before=before,
             after=summary_after,
             corpus=corpus,
-            original=content.summary,
         )
+        merged.summary = _apply_rich_change(content.summary, before, resolved)
 
     for index, (experience, candidate) in enumerate(
         zip(content.experiences, _list(rewritten, "experiences"), strict=False)
@@ -622,15 +738,18 @@ def rewrite(
             continue
         description_after = _text(candidate, "description")
         if description_after is not None:
-            merged.experiences[index].description = _grounded_change(
+            before = view["experiences"][index]["description"]
+            resolved = _grounded_change(
                 warnings,
                 changes,
                 field=f"experiences[{index}].description",
                 label=f"Expérience {index + 1} — description",
-                before=view["experiences"][index]["description"],
+                before=before,
                 after=description_after,
                 corpus=corpus,
-                original=experience.description,
+            )
+            merged.experiences[index].description = _apply_rich_change(
+                experience.description, before, resolved
             )
         for achievement_index, achievement in enumerate(
             _list(candidate, "achievements")
@@ -639,20 +758,23 @@ def rewrite(
                 break
             if not isinstance(achievement, str) or not achievement.strip():
                 continue
-            before = experience.achievements[achievement_index]
+            before = view["experiences"][index]["achievements"][achievement_index]
+            resolved = _grounded_change(
+                warnings,
+                changes,
+                field=(
+                    f"experiences[{index}].achievements[{achievement_index}]"
+                ),
+                label=(
+                    f"Expérience {index + 1} — réalisation {achievement_index + 1}"
+                ),
+                before=before,
+                after=achievement,
+                corpus=corpus,
+            )
             merged.experiences[index].achievements[achievement_index] = (
-                _grounded_change(
-                    warnings,
-                    changes,
-                    field=(
-                        f"experiences[{index}].achievements[{achievement_index}]"
-                    ),
-                    label=(
-                        f"Expérience {index + 1} — réalisation {achievement_index + 1}"
-                    ),
-                    before=before,
-                    after=achievement,
-                    corpus=corpus,
+                _apply_rich_change(
+                    experience.achievements[achievement_index], before, resolved
                 )
             )
 
@@ -670,9 +792,10 @@ def rewrite(
                 continue
             description_after = _text(item_candidate, "description")
             if description_after is not None:
-                merged.custom_sections[section_index].items[
-                    item_index
-                ].description = _grounded_change(
+                before = view["custom_sections"][section_index]["items"][item_index][
+                    "description"
+                ]
+                resolved = _grounded_change(
                     warnings,
                     changes,
                     field=(
@@ -683,16 +806,17 @@ def rewrite(
                         f"Section {section.title or section_index + 1} — "
                         f"{item.title or item_index + 1}"
                     ),
-                    before=view["custom_sections"][section_index]["items"][item_index][
-                        "description"
-                    ],
+                    before=before,
                     after=description_after,
                     corpus=corpus,
-                    original=item.description,
+                )
+                merged.custom_sections[section_index].items[
+                    item_index
+                ].description = _apply_rich_change(
+                    item.description, before, resolved
                 )
 
     warnings = _dedupe(warnings)
-    organization_id = cv_service.primary_organization_id(db, user.id)
     if organization_id is not None:
         record_usage(
             db,
@@ -700,6 +824,7 @@ def rewrite(
             user_id=user.id,
             operation="cv.rewrite",
             result=result,
+            reservation=reservation,
         )
         db.flush()
 
@@ -746,14 +871,40 @@ def coach(db: Session, user: User, payload: CoachRequest) -> CoachResponse:
     for message in payload.messages:
         messages.append(ChatMessage(role=message.role, content=message.content))
 
+    organization_id = cv_service.primary_organization_id(db, user.id)
+    provider = _provider_for("cv.coach")
+    reservation = _reserve_llm(
+        db,
+        organization_id=organization_id,
+        user_id=user.id,
+        operation="cv.coach",
+        provider=provider,
+        messages=messages,
+    )
     try:
-        result = get_llm_provider().chat(messages)
+        with guards.ai_task_slot(_guard_key(organization_id, user.id)):
+            result = provider.chat(messages)
     except Exception:
+        if reservation is not None:
+            credits_service.release_llm_reservation(db, reservation)
         logger.exception("CV coach provider failure")
         raise ServiceUnavailableError(_UNAVAILABLE_MESSAGE) from None
 
     if result.provider == "extractive" or not result.text.strip():
+        if reservation is not None:
+            credits_service.release_llm_reservation(db, reservation)
         raise ServiceUnavailableError(_UNAVAILABLE_MESSAGE)
+
+    if organization_id is not None:
+        record_usage(
+            db,
+            organization_id=organization_id,
+            user_id=user.id,
+            operation="cv.coach",
+            result=result,
+            reservation=reservation,
+        )
+        db.flush()
 
     return CoachResponse(
         reply=result.text.strip(), provider=result.provider, model=result.model

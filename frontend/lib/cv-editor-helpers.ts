@@ -1,8 +1,35 @@
 import type {
+  CvImportResult,
   CvSectionKey,
   ResumeContent,
   ResumeCustomSection,
 } from "@/lib/cv-api";
+
+export function buildExperiencePatch(
+  description: string | undefined,
+  achievements: string[] | undefined,
+): { description?: string; achievements?: string[] } | null {
+  const hasDescription = typeof description === "string" && description.trim() !== "";
+  const hasAchievements = Array.isArray(achievements) && achievements.some((a) => a.trim() !== "");
+
+  if (!hasDescription && !hasAchievements) {
+    return null;
+  }
+
+  const patch: { description?: string; achievements?: string[] } = {};
+
+  if (hasDescription) {
+    patch.description = description;
+  }
+
+  if (hasAchievements) {
+    patch.achievements = achievements
+      .filter((a) => a.trim() !== "")
+      .map((a) => a.trim());
+  }
+
+  return patch;
+}
 
 export type HistoryState<T> = {
   past: T[];
@@ -232,6 +259,73 @@ function setRewriteValue(
     return true;
   }
   return setRewriteValue(node[step.key], steps.slice(1), value);
+}
+
+const RESUME_CONTENT_ARRAY_FIELDS = [
+  "experiences",
+  "education",
+  "skills",
+  "languages",
+  "certifications",
+  "interests",
+  "custom_sections",
+  "qualities",
+  "section_order",
+  "hidden_sections",
+] as const;
+
+function isValidResumeContent(value: unknown): value is ResumeContent {
+  if (!isRecord(value)) return false;
+  if (!isRecord(value.basics)) return false;
+  if (typeof value.summary !== "string") return false;
+  return RESUME_CONTENT_ARRAY_FIELDS.every((field) => Array.isArray(value[field]));
+}
+
+/**
+ * Parses the LinkedIn import payload persisted in localStorage. Returns null
+ * when the stored value is missing, not valid JSON, or does not contain a
+ * ResumeContent object (e.g. an array or null).
+ */
+export function parseStoredLinkedInImport(raw: string | null): CvImportResult | null {
+  if (!raw) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed) || !isValidResumeContent(parsed.content)) return null;
+  return {
+    content: parsed.content,
+    warnings: Array.isArray(parsed.warnings)
+      ? parsed.warnings.filter((item): item is string => typeof item === "string")
+      : [],
+    photo_base64: typeof parsed.photo_base64 === "string" ? parsed.photo_base64 : null,
+    photo_extension:
+      typeof parsed.photo_extension === "string" ? parsed.photo_extension : null,
+  };
+}
+
+/**
+ * Returns false when the keyboard event target is an editable field so the
+ * browser's native Ctrl/Cmd+Z is preserved instead of being intercepted.
+ */
+export function shouldHandleUndoShortcut(target: unknown): boolean {
+  if (!target || typeof target !== "object") return true;
+  const element = target as {
+    tagName?: unknown;
+    isContentEditable?: unknown;
+    getAttribute?: (name: string) => string | null;
+  };
+  if (element.isContentEditable === true) return false;
+  const tagName =
+    typeof element.tagName === "string" ? element.tagName.toUpperCase() : "";
+  if (tagName === "INPUT" || tagName === "TEXTAREA") return false;
+  if (typeof element.getAttribute === "function") {
+    const editable = element.getAttribute("contenteditable");
+    if (editable !== null && editable.toLowerCase() !== "false") return false;
+  }
+  return true;
 }
 
 /**

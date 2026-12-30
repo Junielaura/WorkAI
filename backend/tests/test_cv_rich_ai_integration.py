@@ -4,6 +4,7 @@ from fastapi.testclient import TestClient
 
 from app.ai.llm import LLMResult
 from app.modules.cv.analysis import analyze_content
+from app.modules.cv.rich_text import rich_text_to_plain_text
 from app.modules.cv.schemas import ResumeContent
 
 
@@ -67,7 +68,7 @@ def _rich_resume(client: TestClient, headers: dict[str, str]) -> str:
                             '<p data-align="center"><i>Description</i> riche en '
                             "backend.</p>"
                         ),
-                        "achievements": ["API fiables"],
+                        "achievements": ["<ul><li>API fiables</li></ul>"],
                     }
                 ],
                 "education": [
@@ -181,10 +182,16 @@ def test_rewrite_uses_plain_text_for_html_inputs_and_diff(
     body = response.json()
     changes = {change["field"]: change for change in body["changes"]}
     assert "<" not in changes["summary"]["before"]
-    assert changes["summary"]["before"] == "Profil développeuse backend expérimentée.\n- API robustes"
+    assert changes["summary"]["before"] == (
+        "Profil développeuse backend expérimentée.\n- API robustes"
+    )
     assert changes["experiences[0].description"]["before"] == "Description riche en backend."
     assert changes["custom_sections[0].items[0].description"]["before"] == "Section riche et utile."
-    assert body["content"]["summary"] == "Profil développeuse backend confirmée."
+    # Le contenu fusionné conserve le balisage riche et le texte traduit/réécrit.
+    assert rich_text_to_plain_text(body["content"]["summary"]) == (
+        "Profil développeuse backend confirmée."
+    )
+    assert "<b>" in body["content"]["summary"]
 
 
 def test_rewrite_unchanged_html_field_keeps_original_markup(
@@ -203,6 +210,190 @@ def test_rewrite_unchanged_html_field_keeps_original_markup(
     assert response.status_code == 200, response.text
     content = response.json()["content"]
     assert content["summary"].startswith("<p><b>Profil</b>")
+
+
+def test_translate_preserves_rich_markup_while_sending_plain_text(
+    client: TestClient, register, monkeypatch
+) -> None:
+    account = register(email="cv-rich-translate-keep@example.com")
+    headers = _headers(account["access_token"])
+    resume_id = _rich_resume(client, headers)
+    captured: list = []
+    translated = {
+        "summary": "Experienced backend developer profile.\n- Reliable APIs",
+        "experiences": [
+            {
+                "description": "Description rich in backend.",
+                "achievements": ["- Reliable APIs"],
+            }
+        ],
+        "education": [{"description": "Computer science education."}],
+        "custom_sections": [{"items": [{"description": "Useful rich section."}]}],
+    }
+    _patch(monkeypatch, _FakeProvider(json.dumps(translated), captured))
+
+    response = client.post(
+        f"/api/v1/cv/resumes/{resume_id}/translate",
+        headers=headers,
+        json={"target_language": "en"},
+    )
+    assert response.status_code == 200, response.text
+    content = response.json()["content"]
+
+    # Prompt reste en texte brut.
+    sent = captured[0]["messages"][-1].content
+    assert "<" not in sent
+
+    # Le paragraphe gras et la liste sont conservés.
+    summary = content["summary"]
+    assert "<b>" in summary
+    assert "<ul>" in summary and "<li>" in summary
+    assert "Reliable APIs" in rich_text_to_plain_text(summary)
+
+    # L'alignement et l'italique du paragraphe sont conservés.
+    description = content["experiences"][0]["description"]
+    assert 'data-align="center"' in description
+    assert "<i>" in description
+    assert "Description rich in backend." in rich_text_to_plain_text(description)
+
+    # La liste de réalisations est conservée.
+    achievement = content["experiences"][0]["achievements"][0]
+    assert "<ul>" in achievement and "<li>" in achievement
+    assert "Reliable APIs" in rich_text_to_plain_text(achievement)
+
+    # Les descriptions éducation / section personnalisée restent des paragraphes.
+    assert content["education"][0]["description"].startswith("<p>")
+    assert content["custom_sections"][0]["items"][0]["description"].startswith("<p>")
+
+
+def test_translate_unchanged_text_keeps_exact_markup(
+    client: TestClient, register, monkeypatch
+) -> None:
+    account = register(email="cv-rich-translate-same@example.com")
+    headers = _headers(account["access_token"])
+    resume_id = _rich_resume(client, headers)
+    original = client.get(
+        f"/api/v1/cv/resumes/{resume_id}", headers=headers
+    ).json()["content"]["summary"]
+    # Le fournisseur renvoie le texte brut original (inchangé).
+    _patch(
+        monkeypatch,
+        _FakeProvider(
+            json.dumps({"summary": rich_text_to_plain_text(original)})
+        ),
+    )
+
+    response = client.post(
+        f"/api/v1/cv/resumes/{resume_id}/translate",
+        headers=headers,
+        json={"target_language": "en"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["content"]["summary"] == original
+
+
+def test_rewrite_preserves_rich_markup_while_diff_stays_plain(
+    client: TestClient, register, monkeypatch
+) -> None:
+    account = register(email="cv-rich-rewrite-markup@example.com")
+    headers = _headers(account["access_token"])
+    resume_id = _rich_resume(client, headers)
+    captured: list = []
+    rewritten = {
+        "summary": "Profil développeuse backend confirmée.\n- API éprouvées",
+        "experiences": [
+            {
+                "description": "Description backend améliorée.",
+                "achievements": ["- API améliorées"],
+            }
+        ],
+        "custom_sections": [{"items": [{"description": "Section améliorée."}]}],
+    }
+    _patch(monkeypatch, _FakeProvider(json.dumps(rewritten), captured))
+
+    response = client.post(
+        f"/api/v1/cv/resumes/{resume_id}/rewrite",
+        headers=headers,
+        json={},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    content = body["content"]
+
+    summary = content["summary"]
+    assert "<b>" in summary
+    assert "<ul>" in summary and "<li>" in summary
+    assert "API éprouvées" in rich_text_to_plain_text(summary)
+
+    description = content["experiences"][0]["description"]
+    assert 'data-align="center"' in description
+    assert "<i>" in description
+
+    achievement = content["experiences"][0]["achievements"][0]
+    assert "<ul>" in achievement and "API améliorées" in rich_text_to_plain_text(
+        achievement
+    )
+
+    # Les diffs (before/after) restent du texte brut.
+    changes = {change["field"]: change for change in body["changes"]}
+    assert "<" not in changes["summary"]["before"]
+    assert "<" not in changes["summary"]["after"]
+    assert (
+        changes["summary"]["before"]
+        == "Profil développeuse backend expérimentée.\n- API robustes"
+    )
+    assert changes["summary"]["after"] == (
+        "Profil développeuse backend confirmée.\n- API éprouvées"
+    )
+
+
+def test_rewrite_unknown_section_returns_400_without_provider_call(
+    client: TestClient, register, monkeypatch
+) -> None:
+    account = register(email="cv-rich-rewrite-bad-section@example.com")
+    headers = _headers(account["access_token"])
+    resume_id = _rich_resume(client, headers)
+    captured: list = []
+    _patch(monkeypatch, _FakeProvider("{}", captured))
+
+    response = client.post(
+        f"/api/v1/cv/resumes/{resume_id}/rewrite",
+        headers=headers,
+        json={"sections": ["inconnu"]},
+    )
+    assert response.status_code == 400, response.text
+    error = response.json()["error"]
+    assert error["code"] == "app_error"
+    assert "section" in error["message"].lower()
+    # Aucun appel fournisseur n'est effectué.
+    assert captured == []
+
+
+def test_rewrite_mixed_unknown_section_still_rewrites_valid_section(
+    client: TestClient, register, monkeypatch
+) -> None:
+    account = register(email="cv-rich-rewrite-mixed-section@example.com")
+    headers = _headers(account["access_token"])
+    resume_id = _rich_resume(client, headers)
+    captured: list = []
+    _patch(
+        monkeypatch,
+        _FakeProvider(
+            json.dumps({"summary": "Profil backend confirmée."}), captured
+        ),
+    )
+
+    response = client.post(
+        f"/api/v1/cv/resumes/{resume_id}/rewrite",
+        headers=headers,
+        json={"sections": ["summary", "inconnu"]},
+    )
+    assert response.status_code == 200, response.text
+    assert captured
+    body = response.json()
+    assert "Profil backend confirmée." in rich_text_to_plain_text(
+        body["content"]["summary"]
+    )
 
 
 def test_analysis_uses_plain_text_not_markup() -> None:

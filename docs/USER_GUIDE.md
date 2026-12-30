@@ -112,17 +112,21 @@ suivre les étapes. Les missions et leurs traces sont conservées.
 - Collez une série de valeurs numériques.
 - L'application calcule une prévision linéaire, la tendance, la qualité (R²), les anomalies et les
   statistiques descriptives.
+- Chaque analyse est enregistrée dans l'organisation courante et peut être consultée dans
+  l'historique.
 - Tout est calculé localement, sans appel à un service externe.
 
 ## 13. Marketplace
 
-Installez un modèle de workflow prêt à l'emploi. Il est créé en brouillon dans Automations ; vous
-devez le valider et le publier avant de l'exécuter.
+Installez un modèle de workflow publié. Il est créé en brouillon dans Automations ; vous devez le
+valider et le publier avant de l'exécuter. Les personnes autorisées peuvent aussi proposer un
+workflow au catalogue; une annonce est visible après approbation par un modérateur plateforme.
 
 ## 14. Connecteurs
 
-Déclarez un webhook, un accès HTTP, un import CSV ou un connecteur manuel. Cette version stocke la
-configuration et permet de l'activer/désactiver ; les appels sortants ne sont pas encore exécutés.
+Déclarez un webhook, un accès HTTP, un import CSV ou un connecteur manuel. Les connecteurs HTTP et
+webhook actifs peuvent être testés à la demande; les domaines privés sont bloqués par sécurité.
+Aucun appel sortant automatique n'est lancé à la création.
 
 ## 15. Activité
 

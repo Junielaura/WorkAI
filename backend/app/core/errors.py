@@ -17,6 +17,11 @@ class AppError(Exception):
         self.details = details
 
 
+class QuotaExceededError(AppError):
+    status_code = status.HTTP_400_BAD_REQUEST
+    code = "quota_exceeded"
+
+
 class UnauthorizedError(AppError):
     status_code = status.HTTP_401_UNAUTHORIZED
     code = "unauthorized"
@@ -50,6 +55,16 @@ class UnsupportedMediaTypeError(AppError):
 class ServiceUnavailableError(AppError):
     status_code = status.HTTP_503_SERVICE_UNAVAILABLE
     code = "ai_unavailable"
+
+
+class RateLimitExceededError(AppError):
+    status_code = status.HTTP_429_TOO_MANY_REQUESTS
+    code = "rate_limit_exceeded"
+
+
+class ConcurrencyLimitError(AppError):
+    status_code = status.HTTP_429_TOO_MANY_REQUESTS
+    code = "too_many_concurrent_tasks"
 
 
 def _payload(code: str, message: str, details: Any | None = None) -> dict[str, Any]:

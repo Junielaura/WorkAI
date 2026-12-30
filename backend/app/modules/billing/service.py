@@ -6,6 +6,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
+from app.modules.billing import credits as credits_service
 from app.modules.billing.models import (
     CreditTransaction,
     CreditWallet,
@@ -30,6 +31,13 @@ DEFAULT_PLANS: tuple[dict, ...] = (
             ("dashboards", "3 tableaux de bord", 3, "tableaux"),
             ("reports", "5 rapports périodiques", 5, "rapports"),
             ("members", "5 membres", 5, "membres"),
+            ("workflow_runs", "20 exécutions de workflow / mois", 20, "exécutions"),
+            (
+                "storage_bytes",
+                "100 Mo de stockage",
+                100 * 1024 * 1024,
+                "octets",
+            ),
             ("ai_credits", "100 crédits IA / mois", 100, "crédits"),
         ),
     },
@@ -44,6 +52,13 @@ DEFAULT_PLANS: tuple[dict, ...] = (
             ("dashboards", "Tableaux de bord illimités", None, "tableaux"),
             ("reports", "Rapports illimités et exports DOCX/PDF/XLSX", None, "rapports"),
             ("members", "20 membres", 20, "membres"),
+            ("workflow_runs", "500 exécutions de workflow / mois", 500, "exécutions"),
+            (
+                "storage_bytes",
+                "5 Go de stockage",
+                5 * 1024 * 1024 * 1024,
+                "octets",
+            ),
             ("ai_credits", "5 000 crédits IA / mois", 5000, "crédits"),
         ),
     },
@@ -58,6 +73,13 @@ DEFAULT_PLANS: tuple[dict, ...] = (
             ("dashboards", "Tableaux de bord illimités", None, "tableaux"),
             ("reports", "Rapports et exports illimités", None, "rapports"),
             ("members", "Membres illimités", None, "membres"),
+            ("workflow_runs", "Exécutions de workflow illimitées", None, "exécutions"),
+            (
+                "storage_bytes",
+                "50 Go de stockage",
+                50 * 1024 * 1024 * 1024,
+                "octets",
+            ),
             ("ai_credits", "Crédits IA personnalisés", None, "crédits"),
             ("connectors", "Connecteurs et API avancée", None, "connecteurs"),
         ),
@@ -68,22 +90,36 @@ DEFAULT_PLANS: tuple[dict, ...] = (
 def ensure_default_plans(db: Session) -> None:
     codes = [definition["code"] for definition in DEFAULT_PLANS]
     existing = {
-        plan.code
+        plan.code: plan
         for plan in db.execute(select(Plan).where(Plan.code.in_(codes))).scalars().all()
     }
     for definition in DEFAULT_PLANS:
-        if definition["code"] in existing:
-            continue
-        plan = Plan(
-            code=definition["code"],
-            name=definition["name"],
-            description=definition["description"],
-            price_monthly=definition["price_monthly"],
-            currency="EUR",
-            is_public=True,
-            is_active=True,
-            sort_order=definition["sort_order"],
-            features=[
+        plan = existing.get(definition["code"])
+        if plan is None:
+            plan = Plan(
+                code=definition["code"],
+                name=definition["name"],
+                description=definition["description"],
+                price_monthly=definition["price_monthly"],
+                currency="EUR",
+                is_public=True,
+                is_active=True,
+                sort_order=definition["sort_order"],
+                features=[],
+            )
+            db.add(plan)
+            db.flush()
+            existing_keys: set[str] = set()
+        else:
+            if plan.is_customized:
+                continue
+            existing_keys = {feature.key for feature in plan.features}
+        for index, (key, label, limit_value, unit) in enumerate(
+            definition["features"]
+        ):
+            if key in existing_keys:
+                continue
+            plan.features.append(
                 PlanFeature(
                     key=key,
                     label=label,
@@ -91,14 +127,87 @@ def ensure_default_plans(db: Session) -> None:
                     unit=unit,
                     sort_order=index,
                 )
-                for index, (key, label, limit_value, unit) in enumerate(
-                    definition["features"]
-                )
-            ],
-        )
-        db.add(plan)
+            )
     db.flush()
 
+
+def plan_snapshot(plan: Plan) -> dict[str, Any]:
+    return {
+        "id": str(plan.id),
+        "code": plan.code,
+        "name": plan.name,
+        "description": plan.description,
+        "price_monthly": plan.price_monthly,
+        "currency": plan.currency,
+        "features": [
+            {
+                "key": feature.key,
+                "label": feature.label,
+                "limit_value": feature.limit_value,
+                "unit": feature.unit,
+                "sort_order": feature.sort_order,
+            }
+            for feature in sorted(plan.features, key=lambda item: item.sort_order)
+        ],
+    }
+
+
+def effective_plan_snapshot(subscription: Subscription) -> dict[str, Any]:
+    if subscription.plan_snapshot:
+        return dict(subscription.plan_snapshot)
+    return plan_snapshot(subscription.plan)
+
+
+def snapshot_subscription(subscription: Subscription) -> dict[str, Any]:
+    if not subscription.plan_snapshot:
+        subscription.plan_snapshot = plan_snapshot(subscription.plan)
+    return dict(subscription.plan_snapshot)
+
+
+def subscription_out(subscription: Subscription) -> dict[str, Any]:
+    return {
+        "id": subscription.id,
+        "status": subscription.status,
+        "started_at": subscription.started_at,
+        "current_period_end": subscription.current_period_end,
+        "plan": effective_plan_snapshot(subscription),
+        "plan_snapshot": subscription.plan_snapshot,
+        "payment_reference": getattr(subscription, "payment_reference", None),
+        "payment_status": getattr(subscription, "payment_status", None),
+        "checkout_url": getattr(subscription, "checkout_url", None),
+    }
+
+
+def apply_plan(db: Session, subscription: Subscription, plan: Plan) -> None:
+    subscription.plan_id = plan.id
+    subscription.plan = plan
+    subscription.status = "active"
+    subscription.plan_snapshot = plan_snapshot(plan)
+    db.flush()
+
+    wallet = get_or_create_wallet(db, organization_id=subscription.organization_id)
+    for feature in plan.features:
+        if feature.key == "ai_credits":
+            if feature.limit_value is not None:
+                wallet.monthly_balance = feature.limit_value
+                wallet.period_start = datetime.now(UTC).replace(
+                    day=1, hour=0, minute=0, second=0, microsecond=0
+                )
+            wallet.balance = wallet.monthly_balance + wallet.pack_balance
+            db.flush()
+            break
+
+
+def plan_feature_limit(
+    db: Session, organization_id: uuid.UUID, key: str
+) -> int | None:
+    subscription = get_subscription(db, organization_id)
+    if subscription is None:
+        return 0
+    for feature in effective_plan_snapshot(subscription)["features"]:
+        if feature["key"] == key:
+            return feature["limit_value"]
+    return None
 
 def list_public_plans(db: Session) -> list[Plan]:
     ensure_default_plans(db)
@@ -138,7 +247,7 @@ def assign_plan(
     )
     db.add(subscription)
     db.flush()
-    get_or_create_wallet(db, organization_id=organization_id, initial_balance=100)
+    get_or_create_wallet(db, organization_id=organization_id)
     return subscription
 
 
@@ -149,19 +258,13 @@ def get_subscription(db: Session, organization_id: uuid.UUID) -> Subscription | 
 
 
 def get_or_create_wallet(
-    db: Session, *, organization_id: uuid.UUID, initial_balance: int = 0
+    db: Session, *, organization_id: uuid.UUID, initial_balance: int | None = None
 ) -> CreditWallet:
-    wallet = db.execute(
-        select(CreditWallet).where(CreditWallet.organization_id == organization_id)
-    ).scalar_one_or_none()
-    if wallet is None:
-        wallet = CreditWallet(
-            organization_id=organization_id, balance=initial_balance
-        )
-        db.add(wallet)
-        db.flush()
-    return wallet
-
+    return credits_service.get_or_create_wallet(
+        db,
+        organization_id=organization_id,
+        initial_balance=initial_balance,
+    )
 
 def _used_metric(db: Session, organization_id: uuid.UUID, metric: str) -> int:
     model: type[Any] | None = {
@@ -182,64 +285,71 @@ def _used_metric(db: Session, organization_id: uuid.UUID, metric: str) -> int:
 
 
 def usage_summary(db: Session, *, organization_id: uuid.UUID) -> dict:
+    from app.modules.billing import quotas
+
     subscription = get_subscription(db, organization_id)
     if subscription is None:
         raise AppError("Aucun abonnement actif pour cette organisation.")
-    wallet = get_or_create_wallet(db, organization_id=organization_id, initial_balance=100)
+    ensure_default_plans(db)
+    subscription = get_subscription(db, organization_id)
+    assert subscription is not None
+    wallet = get_or_create_wallet(db, organization_id=organization_id)
+    effective_plan = effective_plan_snapshot(subscription)
     features = []
-    for feature in subscription.plan.features:
-        if feature.key == "ai_credits":
-            used = max(0, 100 - wallet.balance)
+    over_quota_features: list[str] = []
+    for feature in effective_plan["features"]:
+        limit = feature.get("limit_value")
+        key = feature["key"]
+        if key == "ai_credits":
+            if limit is None:
+                used = 0
+            else:
+                used = max(0, limit - wallet.monthly_balance)
         else:
-            used = _used_metric(db, organization_id, feature.key)
-        remaining = (
-            None if feature.limit_value is None else max(feature.limit_value - used, 0)
-        )
+            used = quotas.used_for(db, organization_id, key)
+        remaining = None if limit is None else max(limit - used, 0)
+        if limit is not None and used > limit:
+            over_quota_features.append(key)
         features.append(
             {
-                "key": feature.key,
-                "label": feature.label,
-                "limit": feature.limit_value,
+                "key": key,
+                "label": feature["label"],
+                "limit": limit,
                 "used": used,
                 "remaining": remaining,
-                "unit": feature.unit,
+                "unit": feature.get("unit"),
             }
         )
     return {
-        "plan": subscription.plan,
+        "plan": effective_plan,
         "period": datetime.now(UTC).strftime("%Y-%m"),
         "features": features,
-        "credits": {"balance": wallet.balance},
+        "over_quota": bool(over_quota_features),
+        "over_quota_features": over_quota_features,
+        "credits": {
+            "balance": wallet.balance,
+            "monthly_balance": wallet.monthly_balance,
+            "pack_balance": wallet.pack_balance,
+            "period_start": wallet.period_start,
+        },
     }
 
 
 def change_plan(
-    db: Session, *, organization_id: uuid.UUID, plan_code: str
+    db: Session,
+    *,
+    organization_id: uuid.UUID,
+    plan_code: str,
+    user_id: uuid.UUID | None = None,
 ) -> Subscription:
-    subscription = get_subscription(db, organization_id)
-    if subscription is None:
-        raise AppError("Aucun abonnement à modifier.")
-    plan = get_plan_by_code(db, plan_code)
-    if plan is None or not plan.is_active:
-        raise AppError("Offre inconnue ou inactive.")
-    subscription.plan_id = plan.id
-    subscription.plan = plan
-    subscription.status = "active"
-    db.flush()
+    from app.modules.billing import payments
 
-    # Adjust credit wallet balance based on new plan's ai_credits feature
-    wallet = get_or_create_wallet(db, organization_id=organization_id, initial_balance=100)
-    for feature in plan.features:
-        if feature.key == "ai_credits":
-            # Set balance to the new plan's limit; keep existing usage history
-            wallet.balance = feature.limit_value if feature.limit_value is not None else 100
-            db.flush()
-            break
-
-    # TODO: integrate with payment provider when BILLING_PROVIDER != mock
-    # get_payment_provider().update_subscription(...)
-
-    return subscription
+    return payments.change_plan(
+        db,
+        organization_id=organization_id,
+        plan_code=plan_code,
+        user_id=user_id,
+    )
 
 
 def consume_credits(
@@ -250,23 +360,17 @@ def consume_credits(
     reason: str,
     user_id: uuid.UUID | None = None,
 ) -> CreditWallet:
-    wallet = get_or_create_wallet(db, organization_id=organization_id, initial_balance=100)
-    if amount <= 0:
-        raise AppError("Le montant doit être positif.")
-    if wallet.balance < amount:
-        raise AppError("Crédits IA insuffisants.")
-    wallet.balance -= amount
-    db.add(
-        CreditTransaction(
-            organization_id=organization_id,
-            amount=-amount,
-            reason=reason,
-            created_by=user_id,
-        )
-    )
-    db.flush()
-    return wallet
+    from app.core.config import settings
 
+    return credits_service.charge_credits(
+        db,
+        organization_id=organization_id,
+        amount=amount,
+        reason=reason,
+        kind="manual_consume",
+        user_id=user_id,
+        cost_eur=amount * float(getattr(settings, "CREDIT_EUR_VALUE", 0.01)),
+    )
 
 def list_credit_transactions(
     db: Session, *, organization_id: uuid.UUID
@@ -279,4 +383,21 @@ def list_credit_transactions(
         )
         .scalars()
         .all()
+    )
+
+
+def purchase_credit_pack(
+    db: Session,
+    *,
+    organization_id: uuid.UUID,
+    pack_code: str,
+    user_id: uuid.UUID | None = None,
+) -> dict:
+    from app.modules.billing import payments
+
+    return payments.purchase_credit_pack(
+        db,
+        organization_id=organization_id,
+        pack_code=pack_code,
+        user_id=user_id,
     )

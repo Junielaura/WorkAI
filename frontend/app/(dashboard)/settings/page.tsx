@@ -16,9 +16,15 @@ import {
   Skeleton,
 } from "@/components/ui";
 import {
+  paymentReturnFeedback,
+  type PaymentReturnFeedback,
+} from "@/lib/admin-helpers";
+import {
   ApiError,
   api,
   type BillingUsage,
+  type CreditPack,
+  type CreditTransaction,
   type Member,
   type MeResponse,
   type Organization,
@@ -44,6 +50,15 @@ export default function SettingsPage() {
   const [membersError, setMembersError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [usage, setUsage] = useState<BillingUsage | null>(null);
+  const [packs, setPacks] = useState<CreditPack[] | null>(null);
+  const [paymentProvider, setPaymentProvider] = useState<string | null>(null);
+  const [transactions, setTransactions] = useState<CreditTransaction[] | null>(null);
+  const [purchasing, setPurchasing] = useState<string | null>(null);
+  const [billingError, setBillingError] = useState<string | null>(null);
+  const [billingSuccess, setBillingSuccess] = useState<string | null>(null);
+  const [paymentFeedback, setPaymentFeedback] = useState<PaymentReturnFeedback | null>(
+    null,
+  );
 
   const [email, setEmail] = useState("");
   const [role, setRole] = useState<string>("collaborator");
@@ -89,6 +104,30 @@ export default function SettingsPage() {
         .catch(() => {
           if (active) setUsage(null);
         });
+      api
+        .getPaymentProvider()
+        .then((result) => {
+          if (active) setPaymentProvider(result.provider);
+        })
+        .catch(() => {
+          if (active) setPaymentProvider(null);
+        });
+      api
+        .listCreditPacks()
+        .then((list) => {
+          if (active) setPacks(list);
+        })
+        .catch(() => {
+          if (active) setPacks([]);
+        });
+      api
+        .listCreditTransactions()
+        .then((list) => {
+          if (active) setTransactions(list);
+        })
+        .catch(() => {
+          if (active) setTransactions([]);
+        });
     }
 
     if (canReadMembers) {
@@ -114,6 +153,30 @@ export default function SettingsPage() {
       window.removeEventListener("sw-profile-updated", handleProfileUpdated);
     };
   }, [canReadBilling, canReadMembers]);
+
+  useEffect(() => {
+    const search = window.location.search;
+    const params = new URLSearchParams(search);
+    const purchase = params.get("purchase");
+    if (!purchase) return;
+    const reference = params.get("reference");
+    if (purchase !== "success" || !reference) {
+      setPaymentFeedback(paymentReturnFeedback(search));
+      return;
+    }
+    let active = true;
+    api
+      .getPayment(reference)
+      .then((payment) => {
+        if (active) setPaymentFeedback(paymentReturnFeedback(search, payment));
+      })
+      .catch(() => {
+        if (active) setPaymentFeedback(paymentReturnFeedback(search));
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   function startProfileEdit() {
     if (!me) return;
@@ -168,6 +231,43 @@ export default function SettingsPage() {
     }
   }
 
+  async function handlePurchasePack(pack: CreditPack) {
+    setBillingError(null);
+    setBillingSuccess(null);
+    setPurchasing(pack.code);
+    try {
+      const result = await api.purchaseCreditPack(pack.code);
+      if (result.checkout_url) {
+        window.location.href = result.checkout_url;
+        return;
+      }
+      setUsage((prev) =>
+        prev
+          ? {
+              ...prev,
+              credits: {
+                ...prev.credits,
+                balance: result.balance,
+                monthly_balance: result.monthly_balance,
+                pack_balance: result.pack_balance,
+              },
+            }
+          : prev,
+      );
+      setBillingSuccess(`${result.credits_added} crédits ajoutés à votre organisation.`);
+      const list = await api.listCreditTransactions();
+      setTransactions(list);
+    } catch (err) {
+      setBillingError(
+        err instanceof ApiError
+          ? err.message
+          : "Achat du pack impossible pour le moment.",
+      );
+    } finally {
+      setPurchasing(null);
+    }
+  }
+
   async function onInvite(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setInviteError(null);
@@ -196,12 +296,22 @@ export default function SettingsPage() {
     }
   }
 
+  const overQuotaLabels = usage?.over_quota
+    ? usage.features
+        .filter((feature) => usage.over_quota_features.includes(feature.key))
+        .map((feature) => feature.label)
+    : [];
+
   return (
     <div className="mx-auto max-w-4xl space-y-6">
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">Paramètres</h1>
         <p className="mt-1 text-sm text-muted">Votre profil, votre organisation et les accès.</p>
       </div>
+
+      {paymentFeedback ? (
+        <Alert variant={paymentFeedback.variant}>{paymentFeedback.message}</Alert>
+      ) : null}
 
       <div className="grid gap-6 lg:grid-cols-2">
         <Card>
@@ -348,6 +458,11 @@ export default function SettingsPage() {
             <p className="mt-1 text-xs text-muted">
               Les quotas sont appliqués par l&apos;offre active et suivis par organisation.
             </p>
+            {paymentProvider ? (
+              <p className="mt-2 text-xs text-muted">
+                Paiement : {paymentProvider === "MockProvider" ? "mode simulation" : paymentProvider}
+              </p>
+            ) : null}
           </div>
           {usage ? <Badge variant="blue">{usage.plan.name}</Badge> : null}
         </CardHeader>
@@ -359,7 +474,27 @@ export default function SettingsPage() {
               <div className="flex flex-wrap items-center gap-3 text-sm">
                 <span className="text-muted">Période : {usage.period}</span>
                 <span className="font-medium">{usage.credits.balance} crédits IA restants</span>
+                <span className="text-muted">
+                  Mensuel : {usage.credits.monthly_balance} · Packs :{" "}
+                  {usage.credits.pack_balance}
+                </span>
+                {usage.credits.period_start ? (
+                  <span className="text-muted">
+                    Réinitialisé le {formatDate(usage.credits.period_start)}
+                  </span>
+                ) : null}
               </div>
+              {billingError ? <Alert variant="danger">{billingError}</Alert> : null}
+              {billingSuccess ? <Alert variant="success">{billingSuccess}</Alert> : null}
+              {usage.over_quota ? (
+                <Alert variant="warning" title="Quota dépassé">
+                  Votre compte dépasse les limites de votre offre
+                  {overQuotaLabels.length > 0 ? ` (${overQuotaLabels.join(", ")})` : ""}.
+                  La consultation et l&apos;export de vos documents restent disponibles,
+                  mais les nouveaux téléversements et créations sont bloqués jusqu&apos;au
+                  changement d&apos;offre ou à la libération de l&apos;espace.
+                </Alert>
+              ) : null}
               <div className="grid gap-3 sm:grid-cols-2">
                 {usage.features.map((feature) => {
                   const ratio =
@@ -387,6 +522,73 @@ export default function SettingsPage() {
                     </div>
                   );
                 })}
+              </div>
+
+              <div className="space-y-2">
+                <h3 className="text-sm font-medium">Packs de crédits</h3>
+                {packs === null ? (
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    <Skeleton className="h-24 w-full" />
+                    <Skeleton className="h-24 w-full" />
+                    <Skeleton className="h-24 w-full" />
+                  </div>
+                ) : packs.length === 0 ? (
+                  <p className="text-sm text-muted">Aucun pack disponible.</p>
+                ) : (
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    {packs.map((pack) => (
+                      <div key={pack.code} className="rounded-lg border border-border p-3">
+                        <p className="text-sm font-medium">{pack.name}</p>
+                        <p className="mt-1 text-xs text-muted">{pack.credits} crédits</p>
+                        <p className="mt-2 text-sm font-medium">
+                          {pack.price_eur.toFixed(2)} {pack.currency}
+                        </p>
+                        {canManage ? (
+                          <Button
+                            className="mt-3 w-full"
+                            size="sm"
+                            disabled={purchasing !== null}
+                            onClick={() => void handlePurchasePack(pack)}
+                          >
+                            {purchasing === pack.code ? "Achat…" : "Acheter"}
+                          </Button>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-2">
+                <h3 className="text-sm font-medium">Historique des crédits</h3>
+                {transactions === null ? (
+                  <Skeleton className="h-16 w-full" />
+                ) : transactions.length === 0 ? (
+                  <p className="text-sm text-muted">Aucune transaction pour le moment.</p>
+                ) : (
+                  <ul className="divide-y divide-border rounded-lg border border-border text-sm">
+                    {transactions.slice(0, 20).map((transaction) => (
+                      <li
+                        key={transaction.id}
+                        className="flex items-center justify-between gap-3 p-3"
+                      >
+                        <div className="min-w-0">
+                          <p className="truncate font-medium">{transaction.reason}</p>
+                          <p className="text-xs text-muted">
+                            {formatDate(transaction.created_at)}
+                            {transaction.balance_after !== null
+                              ? ` · solde ${transaction.balance_after}`
+                              : ""}
+                          </p>
+                        </div>
+                        <Badge variant={transaction.amount >= 0 ? "success" : "neutral"}>
+                          {transaction.amount >= 0 ? "+" : ""}
+                          {transaction.amount}
+                        </Badge>
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
             </>
           )}

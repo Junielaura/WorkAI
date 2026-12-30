@@ -101,6 +101,10 @@ class AiUsageEvent(Base):
     total_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     cost_estimate: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     latency_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    category: Mapped[str] = mapped_column(String(32), default="llm", nullable=False)
+    quantity: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    unit: Mapped[str] = mapped_column(String(32), default="tokens", nullable=False)
+    credits_charged: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
     )

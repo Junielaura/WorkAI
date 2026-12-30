@@ -32,6 +32,7 @@ import {
   type ReactNode,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -75,7 +76,6 @@ import {
   uploadResumePhoto,
   type AiSuggestPayload,
   type CvExportFormat,
-  type CvImportResult,
   type CvLanguage,
   type AnalysisResult,
   type AiSuggestResult,
@@ -130,16 +130,20 @@ import {
 import { richTextToPlainText } from "@/lib/rich-text";
 import {
   createHistory,
+  parseStoredLinkedInImport,
   pushHistory,
   redoHistory,
   reorderCustomSectionItems,
   reorderItems,
   reorderSectionKey,
+  shouldHandleUndoShortcut,
   undoHistory,
   type HistoryState,
 } from "@/lib/cv-editor-helpers";
+import { createSaveCoordinator, type SaveJob } from "@/lib/cv-save-coordinator";
 import { CV_EXAMPLES, type CvExample } from "@/lib/cv-examples";
 import { readLastResumeId, rememberResumeId, resolveCvResumeId } from "@/lib/cv-workspace";
+import { buildExperiencePatch } from "@/lib/cv-editor-helpers";
 import { cn, formatDate } from "@/lib/utils";
 
 const selectClass =
@@ -603,7 +607,7 @@ export default function CvPage() {
     payload: AiSuggestPayload;
     result: AiSuggestResult;
     apply: (text: string) => void;
-    applyExperience?: (description: string, achievements: string[]) => void;
+    applyExperience?: (patch: { description?: string; achievements?: string[] } | null) => void;
   } | null>(null);
   const [rewriteResult, setRewriteResult] = useState<RewriteResult | null>(null);
   const [rewriteBusy, setRewriteBusy] = useState(false);
@@ -663,7 +667,7 @@ export default function CvPage() {
       const nextDraft = toDraft(data);
       lastSavedRef.current = JSON.stringify(nextDraft);
       setResume(data);
-      loadDraft(nextDraft);
+      resetDraft(nextDraft);
       setStep(readStoredStep(id));
       loadedRef.current = id;
     } catch (err) {
@@ -693,27 +697,46 @@ export default function CvPage() {
     };
   }, [openResume]);
 
+  const coordinator = useMemo(
+    () =>
+      createSaveCoordinator<ResumeDraft>(
+        async (job) => {
+          try {
+            setSaveState("saving");
+            const saved = await cvApi.update(job.resumeId, job.value);
+            lastSavedRef.current = job.serialized;
+            setResume(saved);
+            setSaveState("saved");
+            setSummaries((items) =>
+              (items ?? []).map((item) => (item.id === saved.id ? summaryOf(saved) : item)),
+            );
+          } catch (err) {
+            setSaveState("idle");
+            setError(messageFor(err, "Enregistrement impossible. Vérifiez les champs."));
+          }
+        },
+        { debounceMs: 800 },
+      ),
+    [],
+  );
+
   useEffect(() => {
     if (!draft || !selectedId || loadedRef.current !== selectedId) return;
-    const serialized = JSON.stringify(draft);
-    if (lastSavedRef.current === serialized) return;
-    setSaveState("saving");
-    const timer = setTimeout(async () => {
-      try {
-        const saved = await cvApi.update(selectedId, draft);
-        lastSavedRef.current = serialized;
-        setResume(saved);
-        setSaveState("saved");
-        setSummaries((items) =>
-          (items ?? []).map((item) => (item.id === saved.id ? summaryOf(saved) : item)),
-        );
-      } catch (err) {
-        setSaveState("idle");
-        setError(messageFor(err, "Enregistrement impossible. Vérifiez les champs."));
-      }
-    }, 800);
-    return () => clearTimeout(timer);
-  }, [draft, selectedId]);
+    coordinator.schedule(
+      { resumeId: selectedId, value: draft!, serialized: JSON.stringify(draft!) },
+      800,
+    );
+  }, [draft, selectedId, coordinator]);
+
+  const flushPendingSave = () => {
+    if (selectedId) {
+      void coordinator.flush({
+        resumeId: selectedId,
+        value: draft!,
+        serialized: JSON.stringify(draft!),
+      });
+    }
+  };
 
   useEffect(() => {
     let stored: string | null = null;
@@ -724,24 +747,23 @@ export default function CvPage() {
     }
     if (!stored) return;
     try {
-      const result = JSON.parse(stored) as CvImportResult;
-      if (!result || !Array.isArray(result.content)) return;
+      const result = parseStoredLinkedInImport(stored);
+      if (!result) return;
       setParsedContent(result.content);
       setParsedPhoto(
         result.photo_base64 && result.photo_extension
           ? { base64: result.photo_base64, extension: result.photo_extension }
           : null,
       );
-      setImportWarnings(result.warnings ?? []);
+      setImportWarnings(result.warnings);
       setImportStep("review");
       setImportOpen(true);
-    } catch {
-      // Résultat LinkedIn invalide : on ignore silencieusement.
-    }
-    try {
-      window.localStorage.removeItem("cv-linkedin-import");
-    } catch {
-      // ignore
+    } finally {
+      try {
+        window.localStorage.removeItem("cv-linkedin-import");
+      } catch {
+        // ignore
+      }
     }
   }, []);
 
@@ -776,7 +798,7 @@ export default function CvPage() {
     lastSavedRef.current = JSON.stringify(nextDraft);
     setSummaries((items) => [summaryOf(created), ...(items ?? [])]);
     setResume(created);
-    loadDraft(nextDraft);
+    resetDraft(nextDraft);
     setSelectedId(created.id);
     loadedRef.current = created.id;
     setSaveState("saved");
@@ -866,6 +888,7 @@ export default function CvPage() {
     if (!resume) return;
     clearMessages();
     setTranslateBusy(true);
+    await flushPendingSave();
     try {
       const result = await cvApi.translate(resume.id, translateTarget);
       setTranslatePreview(result);
@@ -918,6 +941,7 @@ export default function CvPage() {
   const runAnalysis = async () => {
     if (!draft || !resume) return;
     setAnalysisBusy(true);
+    await flushPendingSave();
     try {
       const result = await cvApi.analyze({
         content: draft.content,
@@ -948,6 +972,7 @@ export default function CvPage() {
     if (!draft || !resume) return;
     clearMessages();
     setRewriteBusy(true);
+    await flushPendingSave();
     try {
       const result = await cvApi.rewrite(resume.id, {
         job_description: draft.job_description,
@@ -960,7 +985,7 @@ export default function CvPage() {
     }
   };
 
-  const applyRewriteContent = (content: ResumeContent) => {
+  const applyRewriteContent = async (content: ResumeContent) => {
     if (!draft || !resume) return;
     void cvApi
       .createVersion(resume.id, "Avant réécriture")
@@ -968,6 +993,7 @@ export default function CvPage() {
     const next: ResumeDraft = { ...draft, content };
     commitDraft(next);
     setRewriteResult(null);
+    await flushPendingSave();
   };
 
   const handleLinkedInAuthorize = async () => {
@@ -1014,7 +1040,7 @@ export default function CvPage() {
         } else {
           setSelectedId(null);
           setResume(null);
-          loadDraft(null);
+          resetDraft(null);
           loadedRef.current = null;
         }
       }
@@ -1029,6 +1055,12 @@ export default function CvPage() {
   const loadDraft = (next: ResumeDraft | null) => {
     draftRef.current = next;
     setDraft(next);
+  };
+
+  const resetDraft = (next: ResumeDraft | null) => {
+    draftRef.current = next;
+    setDraft(next);
+    setHistoryState(createHistory(next));
   };
 
   const commitDraft = (next: ResumeDraft | null) => {
@@ -1047,19 +1079,20 @@ export default function CvPage() {
     if (historyState.past.length === 0) return;
     const next = undoHistory(historyState);
     setHistoryState(next);
-    if (next.present) loadDraft(next.present);
+    loadDraft(next.present);
   };
 
   const redoDraft = () => {
     if (historyState.future.length === 0) return;
     const next = redoHistory(historyState);
     setHistoryState(next);
-    if (next.present) loadDraft(next.present);
+    loadDraft(next.present);
   };
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== "z") return;
+      if (!shouldHandleUndoShortcut(event.target)) return;
       event.preventDefault();
       if (event.shiftKey) redoDraft();
       else undoDraft();
@@ -1091,7 +1124,7 @@ export default function CvPage() {
   const requestSuggestion = async (
     payload: AiSuggestPayload,
     apply: (text: string) => void,
-    applyExperience?: (description: string, achievements: string[]) => void,
+    applyExperience?: (patch: { description?: string; achievements?: string[] } | null) => void,
   ) => {
     clearMessages();
     setAiBusy(true);
@@ -1169,7 +1202,7 @@ export default function CvPage() {
         );
         setResume(updated);
         await uploadParsedPhoto(updated.id);
-        loadDraft(nextDraft);
+        resetDraft(nextDraft);
         setStep(2);
         storeStep(resume.id, 2);
         setSaveState("saved");
@@ -1270,6 +1303,7 @@ export default function CvPage() {
     if (!resume) return;
     clearMessages();
     setBusy(true);
+    await flushPendingSave();
     try {
       const blob = await exportResumeBlob(resume.id, format);
       saveBlob(blob, `${slugify(draft?.title ?? resume.title)}_cv.${format}`);
@@ -2383,11 +2417,13 @@ export default function CvPage() {
                               context: experienceAiContext(item),
                             },
                             (text) => updateExperience(index, { description: text }),
-                            (description, achievements) =>
-                              updateExperience(index, {
-                                description: description,
-                                achievements,
-                              }),
+                            (patch) => {
+                              if (patch == null) return;
+                              const experiencePatch = buildExperiencePatch(patch.description, patch.achievements);
+                              if (experiencePatch !== null) {
+                                updateExperience(index, experiencePatch);
+                              }
+                            },
                           )
                         }
                       />
@@ -3431,8 +3467,8 @@ export default function CvPage() {
           }
           onApplyExperience={
             pendingSuggestion.applyExperience
-              ? (description: string, achievements: string[]) => {
-                  pendingSuggestion.applyExperience?.(description, achievements);
+              ? (patch: { description?: string; achievements?: string[] } | null) => {
+                  pendingSuggestion.applyExperience?.(patch);
                   setPendingSuggestion(null);
                 }
               : undefined

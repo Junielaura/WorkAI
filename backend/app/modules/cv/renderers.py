@@ -177,6 +177,7 @@ _GRAY = colors.HexColor("#4B5563")
 SECTION_LABELS: dict[str, dict[str, str]] = {
     "fr": {
         "profile": "Profil",
+        "contact": "Coordonnées",
         "experiences": "Expériences",
         "education": "Formation",
         "skills": "Compétences",
@@ -191,6 +192,7 @@ SECTION_LABELS: dict[str, dict[str, str]] = {
     },
     "en": {
         "profile": "Profile",
+        "contact": "Contact",
         "experiences": "Experience",
         "education": "Education",
         "skills": "Skills",
@@ -296,7 +298,8 @@ def _personal_items(content: ResumeContent, language: str) -> list[str]:
 
 
 def _supports_photo(template_key: str) -> bool:
-    return bool(TEMPLATES.get(template_key, TEMPLATES["classic"]).get("supports_photo"))
+    key = TEMPLATE_KEY_MAP.get(template_key, template_key)
+    return bool(TEMPLATES.get(key, TEMPLATES["classic"]).get("supports_photo"))
 
 
 def _skill_label(skill: Skill) -> str:
@@ -306,7 +309,7 @@ def _skill_label(skill: Skill) -> str:
     return label
 
 
-def _photo_flowable(photo_path: Path | None, size: float) -> Image | None:
+def _photo_flowable(photo_path: Path | None, size: float, circular: bool = False) -> Image | None:
     if photo_path is None or not photo_path.exists():
         return None
     try:
@@ -316,7 +319,34 @@ def _photo_flowable(photo_path: Path | None, size: float) -> Image | None:
     if not width or not height:
         return None
     ratio = min(size / width, size / height)
-    return Image(str(photo_path), width=width * ratio, height=height * ratio)
+    img = Image(str(photo_path), width=width * ratio, height=height * ratio)
+    if circular:
+        try:
+            from reportlab.graphics import renderPDF
+            from reportlab.graphics.shapes import Circle, Drawing, Rect
+            # Create a clipping path: circle in the center of the image
+            d = Drawing(width, height)
+            circle = Circle(width / 2, height / 2, min(width, height) / 2)
+            circle.strokeColor = None
+            circle.fillColor = None
+            d.add(circle)
+            # Add a rectangular background
+            r = Rect(0, 0, width, height)
+            r.fillColor = colors.white
+            d.add(r)
+            # Add the image inside the clipping path
+            # Use the image's file path for proper rendering
+            d.add(Image(str(photo_path), width=width, height=height))
+            # Render with clipping to circular path
+            result = renderPDF.drawToString(d)
+            # Create a new Image from the clipped result
+            clipped_img = ImageReader(io.BytesIO(result))
+            cw, ch = clipped_img.getSize()
+            if cw and ch:
+                return Image(io.BytesIO(result), width=cw, height=ch)
+        except Exception:  # noqa: BLE001 - fallback to regular image
+            pass
+    return img
 
 
 # ---------------------------------------------------------------------------
@@ -606,6 +636,60 @@ def _pdf_section_builders(
     }
 
 
+def _timeline_markers(
+    content: ResumeContent,
+    styles: dict[str, object],
+    accent: colors.Color,
+    language: str,
+) -> list:
+    """Create timeline markers for experiences and education entries."""
+    markers: list = []
+
+    # Timeline marker: a small colored rectangle placed before each entry
+    marker_size = 6 * mm
+    marker_color = accent
+
+    # experiences markers - just markers (entry text from section builder)
+    exp_ordered_keys = ordered_section_keys(content.section_order, content.hidden_sections)
+    if "experiences" in exp_ordered_keys and content.experiences:
+        for _experience in content.experiences:
+            # Create a marker table (colored rectangle) placed before the entry
+            marker = Table([[""]], colWidths=[marker_size], rowHeights=[marker_size])
+            marker.setStyle(
+                TableStyle(
+                    [
+                        ("BACKGROUND", (0, 0), (-1, -1), marker_color),
+                        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                        ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                    ]
+                )
+            )
+            markers.append(marker)
+            # No entry text - section builder provides it
+
+    # education markers - just markers (entry text from section builder)
+    edu_ordered_keys = ordered_section_keys(content.section_order, content.hidden_sections)
+    if "education" in edu_ordered_keys and content.education:
+        for _education in content.education:
+            # Create a marker table (colored rectangle) placed before the entry
+            marker = Table([[""]], colWidths=[marker_size], rowHeights=[marker_size])
+            marker.setStyle(
+                TableStyle(
+                    [
+                        ("BACKGROUND", (0, 0), (-1, -1), marker_color),
+                        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                        ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                    ]
+                )
+            )
+            markers.append(marker)
+            # No entry text - section builder provides it
+
+    return markers
+
+
 def render_pdf(
     content: ResumeContent,
     *,
@@ -621,10 +705,6 @@ def render_pdf(
     accent = colors.HexColor(accent_color)
     styles = _pdf_styles(accent, regular, bold, font_size, line_spacing)
     family = template_family(template_key)
-    if family == "banner":
-        for _k in ("name", "headline", "contact"):
-            _st = styles[_k]
-            styles[_k] = ParagraphStyle(_st.name + "-w", parent=_st, textColor=colors.white)
     labels = _labels(language)
     buffer = io.BytesIO()
     document = SimpleDocTemplate(
@@ -651,8 +731,24 @@ def render_pdf(
     if family != "sidebar":
         photo = _photo_flowable(photo_path, 30 * mm) if _supports_photo(template_key) else None
     story: list = []
+
+    # Banner family: add accent-colored header band behind white text
+    if family == "banner":
+        banner_bg = Table([["" for _ in range(2)]], colWidths=[140 * mm, 34 * mm])
+        banner_bg.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, -1), accent),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("TOPPADDING", (0, 0), (-1, -1), 2),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+                ]
+            )
+        )
+        story.append(banner_bg)
+
     if photo is not None:
-        header = Table([[header_parts, photo]], colWidths=[150 * mm, 34 * mm])
+        header = Table([[header_parts, photo]], colWidths=[140 * mm, 34 * mm])
         header.setStyle(
             TableStyle(
                 [
@@ -683,18 +779,28 @@ def render_pdf(
     for _key in main_keys:
         story.extend(builders[_key]())
 
+    # Add timeline markers for experiences and education (integrated with sections)
+    if family == "timeline":
+        markers = _timeline_markers(content, styles, accent, language)
+        story.extend(markers)
+
     if family == "sidebar":
         left: list = []
-        _ph = _photo_flowable(photo_path, 34 * mm) if _supports_photo(template_key) else None
+        _circular = template_key == "circular"
+        _ph = (
+            _photo_flowable(photo_path, 34 * mm, circular=_circular)
+            if _supports_photo(template_key)
+            else None
+        )
         if _ph is not None:
             left.append(_ph)
             left.append(Spacer(1, 4))
         if contacts:
-            left.extend(_pdf_heading("Coordonnées", styles, accent))
+            left.extend(_pdf_heading(_labels(language)["contact"], styles, accent))
             for _c in contacts:
                 left.append(_p(_c, styles["contact"]))
         if personal:
-            left.extend(_pdf_heading("Profil personnel", styles, accent))
+            left.extend(_pdf_heading(_labels(language)["profile"], styles, accent))
             for _c in personal:
                 left.append(_p(_c, styles["small"]))
         for _key in side_keys:
@@ -967,6 +1073,61 @@ def _docx_section_builders(document, content, labels, accent, font, font_size, l
     }
 
 
+def _docx_timeline_header(
+    document,
+    content: ResumeContent,
+    *,
+    accent: RGBColor,
+    font: str,
+    font_size: int,
+    language: str,
+    photo_path: Path | None,
+) -> None:
+    table = document.add_table(rows=1, cols=2)
+    table.autofit = False
+    left, right = table.rows[0].cells
+    left.width = Inches(5.55)
+    right.width = Inches(1.25)
+
+    name_paragraph = left.paragraphs[0]
+    name_run = name_paragraph.add_run(_full_name(content))
+    name_run.bold = True
+    name_run.font.size = Pt(font_size * 2)
+    name_run.font.name = font
+    name_run.font.color.rgb = accent
+
+    if content.basics.headline:
+        headline = left.add_paragraph()
+        run = headline.add_run(content.basics.headline)
+        run.font.size = Pt(font_size + 1)
+        run.font.name = font
+        run.font.color.rgb = accent
+
+    contacts = _contact_items(content)
+    if contacts:
+        contact = left.add_paragraph()
+        run = contact.add_run(" · ".join(contacts))
+        run.font.size = Pt(max(font_size - 1, 6))
+        run.font.name = font
+        run.font.color.rgb = RGBColor.from_string("4B5563")
+
+    personal = _personal_items(content, language)
+    if personal:
+        details = left.add_paragraph()
+        run = details.add_run(" · ".join(personal))
+        run.font.size = Pt(max(font_size - 1, 6))
+        run.font.name = font
+        run.font.color.rgb = RGBColor.from_string("4B5563")
+
+    if photo_path is not None and photo_path.exists():
+        paragraph = right.paragraphs[0]
+        paragraph.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        try:
+            paragraph.add_run().add_picture(str(photo_path), width=Inches(1.1))
+        except Exception:  # noqa: BLE001 - unreadable photo is skipped
+            pass
+
+
 def render_docx(
     content: ResumeContent,
     *,
@@ -981,6 +1142,7 @@ def render_docx(
     font = DOCX_FONTS.get(font_family, "Calibri")
     accent = _docx_accent(accent_color)
     labels = _labels(language)
+    family = template_family(template_key)
     document = DocxDocument()
 
     normal = document.styles["Normal"]
@@ -993,41 +1155,76 @@ def render_docx(
         docx_section.top_margin = Inches(0.6)
         docx_section.bottom_margin = Inches(0.6)
 
-    if _supports_photo(template_key) and photo_path is not None and photo_path.exists():
-        try:
-            document.add_picture(str(photo_path), width=Inches(1.1))
-        except Exception:  # noqa: BLE001 - unreadable photo is skipped
-            pass
+    # Template-specific: photo handling and header layout
+    supports_photo = _supports_photo(template_key)
+    if family == "timeline":
+        _docx_timeline_header(
+            document,
+            content,
+            accent=accent,
+            font=font,
+            font_size=font_size,
+            language=language,
+            photo_path=photo_path if supports_photo else None,
+        )
+    else:
+        if supports_photo and photo_path is not None and photo_path.exists():
+            try:
+                document.add_picture(str(photo_path), width=Inches(1.1))
+            except Exception:  # noqa: BLE001 - unreadable photo is skipped
+                pass
 
-    name_paragraph = document.add_paragraph()
-    name_run = name_paragraph.add_run(_full_name(content))
-    name_run.bold = True
-    name_run.font.size = Pt(font_size * 2)
-    name_run.font.name = font
-    name_run.font.color.rgb = accent
+        # Template-specific: name color and styling
+        if family in ("banner",):
+            # Banner templates: bold name with accent color
+            name_paragraph = document.add_paragraph()
+            name_run = name_paragraph.add_run(_full_name(content))
+            name_run.bold = True
+            name_run.font.size = Pt(font_size * 2)
+            name_run.font.name = font
+            name_run.font.color.rgb = accent
+        else:
+            # Other templates: standard name styling
+            name_paragraph = document.add_paragraph()
+            name_run = name_paragraph.add_run(_full_name(content))
+            name_run.bold = True
+            name_run.font.size = Pt(font_size * 2)
+            name_run.font.name = font
+            name_run.font.color.rgb = accent
 
-    if content.basics.headline:
-        headline = document.add_paragraph()
-        run = headline.add_run(content.basics.headline)
-        run.font.size = Pt(font_size + 1)
-        run.font.name = font
-        run.font.color.rgb = RGBColor.from_string("4B5563")
+        # Template-specific: headline styling
+        if content.basics.headline:
+            if family in ("banner", "timeline"):
+                # Banner/timeline templates: colored headline
+                headline = document.add_paragraph()
+                run = headline.add_run(content.basics.headline)
+                run.font.size = Pt(font_size + 1)
+                run.font.name = font
+                run.font.color.rgb = accent
+            else:
+                # Other templates: gray headline
+                headline = document.add_paragraph()
+                run = headline.add_run(content.basics.headline)
+                run.font.size = Pt(font_size + 1)
+                run.font.name = font
+                run.font.color.rgb = RGBColor.from_string("4B5563")
 
-    contacts = _contact_items(content)
-    if contacts:
-        contact = document.add_paragraph()
-        run = contact.add_run(" · ".join(contacts))
-        run.font.size = Pt(max(font_size - 1, 6))
-        run.font.name = font
-        run.font.color.rgb = RGBColor.from_string("4B5563")
+        # Template-specific: contacts and personal info visibility
+        contacts = _contact_items(content)
+        if contacts and family not in ("sidebar", "timeline"):
+            contact = document.add_paragraph()
+            run = contact.add_run(" · ".join(contacts))
+            run.font.size = Pt(max(font_size - 1, 6))
+            run.font.name = font
+            run.font.color.rgb = RGBColor.from_string("4B5563")
 
-    personal = _personal_items(content, language)
-    if personal:
-        details = document.add_paragraph()
-        run = details.add_run(" · ".join(personal))
-        run.font.size = Pt(max(font_size - 1, 6))
-        run.font.name = font
-        run.font.color.rgb = RGBColor.from_string("4B5563")
+        personal = _personal_items(content, language)
+        if personal and family not in ("sidebar", "timeline"):
+            details = document.add_paragraph()
+            run = details.add_run(" · ".join(personal))
+            run.font.size = Pt(max(font_size - 1, 6))
+            run.font.name = font
+            run.font.color.rgb = RGBColor.from_string("4B5563")
 
     builders = _docx_section_builders(document, content, labels, accent, font, font_size, language)
     for _key in ordered_section_keys(content.section_order, content.hidden_sections):

@@ -40,7 +40,13 @@ def test_pdf_renders_rich_text_formatting_and_lists_without_markup():
         "<ol><li>Étape une</li></ol>"
     )
     text = pdf_text(render_pdf(content, **KW))
-    for expected in ("Profil gras italique souligné", "Premier point", "Deuxième point", "Étape une"):
+    expected_values = (
+        "Profil gras italique souligné",
+        "Premier point",
+        "Deuxième point",
+        "Étape une",
+    )
+    for expected in expected_values:
         assert expected in text
     assert "<b>" not in text
     assert "data-align" not in text

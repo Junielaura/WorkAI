@@ -5,15 +5,26 @@ from datetime import UTC, datetime
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
+from app.ai import guards
 from app.ai.llm import ChatMessage, get_llm_provider
 from app.core.config import settings
 from app.core.errors import AppError, NotFoundError
 from app.modules.assistant.service import record_usage
+from app.modules.billing import credits as credits_service
 from app.modules.copilot.agents import get_agent
 from app.modules.copilot.models import Mission, MissionStep
 from app.modules.documents import service as documents_service
 
 logger = logging.getLogger(__name__)
+
+
+def _provider_for(task: str):
+    try:
+        return get_llm_provider(task)
+    except TypeError as exc:
+        if "positional argument" in str(exc) or "takes" in str(exc):
+            return get_llm_provider()
+        raise
 
 
 def create_mission(
@@ -239,9 +250,25 @@ def _llm_step(
     db.add(step)
     db.flush()
 
+    operation = f"copilot.{agent.key}"
+    guards.enforce_ai_rate_limit(str(mission.organization_id), operation=operation)
+    provider = _provider_for(operation)
+    prompt_tokens_est = sum(len(message.content) for message in messages) // 4
+    reservation = credits_service.reserve_llm_credits(
+        db,
+        organization_id=mission.organization_id,
+        user_id=mission.user_id,
+        operation=operation,
+        provider=provider.name,
+        model=provider.model,
+        prompt_tokens_est=prompt_tokens_est,
+        max_tokens=settings.LLM_MAX_TOKENS,
+    )
     try:
-        result = get_llm_provider().chat(messages, context=context)
+        with guards.ai_task_slot(str(mission.organization_id)):
+            result = provider.chat(messages, context=context)
     except Exception as exc:  # noqa: BLE001 - surfaced to mission failure
+        credits_service.release_llm_reservation(db, reservation)
         step.status = "failed"
         step.output_text = f"Échec de l'agent {agent.name}."
         db.flush()
@@ -260,8 +287,9 @@ def _llm_step(
         db,
         organization_id=mission.organization_id,
         user_id=mission.user_id,
-        operation=f"copilot.{agent.key}",
+        operation=operation,
         result=result,
+        reservation=reservation,
     )
     db.flush()
     if agent.max_tokens > 0 and result.total_tokens > agent.max_tokens:

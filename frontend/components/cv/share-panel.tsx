@@ -5,15 +5,12 @@ import { useCallback, useEffect, useState } from "react";
 import { Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Input, Label } from "@/components/ui";
 import { cvApi } from "@/lib/cv-api";
 import type { CollaboratorRole, ResumeCollaborator, ShareState } from "@/lib/cv-api";
+import { isShareActive, shareUrl } from "@/lib/cv-share-helpers";
 
 export type SharePanelProps = {
   resumeId: string;
   onNotice?: (message: string) => void;
 };
-
-function shareUrl(token: string): string {
-  return `${window.location.origin}/cv/public/${token}`;
-}
 
 export function SharePanel({ resumeId, onNotice }: SharePanelProps) {
   const [share, setShare] = useState<ShareState | null>(null);
@@ -51,10 +48,12 @@ export function SharePanel({ resumeId, onNotice }: SharePanelProps) {
     try {
       const shareState = await cvApi.enableShare(resumeId);
       setShare(shareState);
-      const link = shareUrl(shareState.token as string);
-      notify(`Lien de partage : ${link}`);
-      if (navigator.clipboard?.writeText) {
-        void navigator.clipboard.writeText(link).catch(() => undefined);
+      const link = shareUrl(window.location.origin, shareState.token);
+      if (link) {
+        notify(`Lien de partage : ${link}`);
+        if (navigator.clipboard?.writeText) {
+          void navigator.clipboard.writeText(link).catch(() => undefined);
+        }
       }
     } catch {
       setError("Impossible d'activer le partage.");
@@ -64,7 +63,7 @@ export function SharePanel({ resumeId, onNotice }: SharePanelProps) {
   async function revokeShare() {
     try {
       await cvApi.disableShare(resumeId);
-      setShare(null);
+      setShare({ enabled: false, token: null });
       notify("Partage désactivé.");
     } catch {
       setError("Impossible de désactiver le partage.");
@@ -103,30 +102,27 @@ export function SharePanel({ resumeId, onNotice }: SharePanelProps) {
       </CardHeader>
       <CardContent className="space-y-4">
         {error ? <p className="text-sm text-danger">{error}</p> : null}
-        {share ? (
+        {isShareActive(share) ? (
           <div className="space-y-2">
             <p className="text-sm font-medium text-foreground">Lien de partage</p>
             <div className="flex items-center gap-2">
               <input
                 readOnly
-                value={share.token ? shareUrl(share.token) : ""}
+                value={shareUrl(window.location.origin, share.token) ?? ""}
                 aria-label="Lien de partage"
                 className="flex-1 rounded-lg border border-border bg-surface px-3 py-2 text-sm text-foreground"
               />
-              {share.token ? (
-                <Button
-                  variant="secondary"
-                  onClick={() => {
-                    if (share.token) {
-                      void navigator.clipboard?.writeText(shareUrl(share.token as string)).catch(
-                        () => undefined,
-                      );
-                    }
-                  }}
-                >
-                  Copier
-                </Button>
-              ) : null}
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  const link = shareUrl(window.location.origin, share.token);
+                  if (link) {
+                    void navigator.clipboard?.writeText(link).catch(() => undefined);
+                  }
+                }}
+              >
+                Copier
+              </Button>
             </div>
             <Button variant="danger" onClick={() => void revokeShare()}>
               Révoquer le partage

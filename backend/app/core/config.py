@@ -84,8 +84,22 @@ class Settings(BaseSettings):
     RAG_MIN_RESULTS: int = 1
     LLM_TEMPERATURE: float = 0.2
     LLM_MAX_TOKENS: int = 800
+    LLM_HARD_MAX_TOKENS: int = 4000
+    AI_TASK_MODELS: dict[str, str] = Field(default_factory=dict)
+    AI_RATE_LIMIT_PER_MINUTE: int = 30
+    AI_MAX_CONCURRENT_TASKS_PER_ORG: int = 2
+    AI_MAX_CONCURRENT_TASKS_GLOBAL: int = 8
+    AI_CACHE_ENABLED: bool = True
+    AI_CACHE_TTL_SECONDS: int = 300
+    AI_CACHE_MAX_ENTRIES: int = 256
+    DOCUMENT_PROCESSING_MAX_CONCURRENT: int = 2
+    CELERY_TASK_TIME_LIMIT_SECONDS: int = 300
     AI_COST_PER_1K_PROMPT: float = 0.0
     AI_COST_PER_1K_COMPLETION: float = 0.0
+    CREDIT_EUR_VALUE: float = 0.01
+    AI_MODEL_PRICES: dict[str, dict[str, float]] = Field(default_factory=dict)
+    OCR_COST_PER_PAGE_EUR: float = 0.005
+    PROCESSING_COST_PER_DOCUMENT_EUR: float = 0.01
     DELIVERABLE_MAX_SOURCES: int = 10
     DELIVERABLE_MAX_EXCERPTS: int = 8
     DELIVERABLE_MAX_TABLE_ROWS: int = 5000

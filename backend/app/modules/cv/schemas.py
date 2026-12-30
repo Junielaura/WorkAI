@@ -505,8 +505,12 @@ class ResumeSnapshot(BaseModel):
 VersionSource = Literal["manual", "restore", "import", "ai"]
 
 
+Source = Literal["manual", "import", "ai", "edit"]
+
+
 class ResumeVersionCreate(BaseModel):
     label: str = Field(default="", max_length=120)
+    source: Source = "manual"
 
 
 class ResumeVersionSummary(BaseModel):

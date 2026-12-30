@@ -178,6 +178,9 @@ def run_workflow(
         if existing is not None:
             return existing
 
+    from app.modules.billing import quotas
+
+    quotas.check_quota(db, workflow.organization_id, "workflow_runs", 1)
     run = WorkflowRun(
         workflow_id=workflow.id,
         organization_id=workflow.organization_id,

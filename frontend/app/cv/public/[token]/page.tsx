@@ -41,7 +41,13 @@ export default function PublicCvPage({ params }: PublicPageProps) {
 
   useEffect(() => {
     void loadResume();
-  }, [token]);
+
+    return () => {
+      if (photoUrl) {
+        URL.revokeObjectURL(photoUrl);
+      }
+    };
+  }, [loadResume, photoUrl]);
 
   if (loading) {
     return (
@@ -82,18 +88,8 @@ export default function PublicCvPage({ params }: PublicPageProps) {
             </span>
           </div>
 
-          {resume.has_photo && photoUrl ? (
-            <Image
-              src={photoUrl}
-              alt="Photo de profil"
-              width={120}
-              height={120}
-              className="rounded-full object-cover mb-4"
-              style={{ border: "4px solid white" }}
-            />
-          ) : null}
-
           <ResumePreview
+            photoUrl={photoUrl}
             content={resume.content}
             templateKey={resume.template_key}
             accentColor={resume.accent_color}

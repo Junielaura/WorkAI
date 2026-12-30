@@ -79,6 +79,9 @@ def add_member(
     ).scalar_one_or_none()
     if existing is not None:
         raise ConflictError("User is already a member of this organization")
+    from app.modules.billing import quotas
+
+    quotas.check_quota(db, organization_id, "members", 1)
     membership = Membership(user_id=user_id, organization_id=organization_id, role=role)
     db.add(membership)
     db.flush()

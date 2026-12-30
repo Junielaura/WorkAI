@@ -29,6 +29,8 @@ class Permission(StrEnum):
     BILLING_READ = "billing:read"
     BILLING_MANAGE = "billing:manage"
     ADMIN_ACCESS = "admin:access"
+    FORECAST_READ = "forecast:read"
+    FORECAST_WRITE = "forecast:write"
 
 
 _ALL: set[Permission] = set(Permission)
@@ -54,6 +56,9 @@ ROLE_PERMISSIONS: dict[Role, set[Permission]] = {
         Permission.WORKFLOW_RUN,
         Permission.BILLING_READ,
         Permission.BILLING_MANAGE,
+        Permission.ADMIN_ACCESS,
+        Permission.FORECAST_READ,
+        Permission.FORECAST_WRITE,
     },
     Role.COLLABORATOR: {
         Permission.ORG_READ,

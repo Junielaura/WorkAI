@@ -1,6 +1,6 @@
+import re
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
-import re
 from xml.sax.saxutils import escape
 
 ALIGNMENTS = {"left", "center", "right", "justify"}
@@ -280,3 +280,163 @@ def rich_text_to_reportlab_markup(runs: list[RichTextRun]) -> str:
             inner = f"<b>{inner}</b>"
         parts.append(inner)
     return "".join(parts)
+
+
+
+_LIST_ITEM_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+(.*)$")
+_RICH_TAG_RE = re.compile(
+    r"</?(?:p|div|br|b|strong|i|em|u|ul|ol|li)(?:\s[^>]*)?/?>", re.I
+)
+
+
+def _render_runs(runs: list[RichTextRun]) -> str:
+    parts: list[str] = []
+    for run in runs:
+        inner = escape(run.text).replace("\r\n", "\n").replace("\n", "<br/>")
+        if run.underline:
+            inner = f"<u>{inner}</u>"
+        if run.italic:
+            inner = f"<i>{inner}</i>"
+        if run.bold:
+            inner = f"<b>{inner}</b>"
+        parts.append(inner)
+    return "".join(parts)
+
+
+def _distribute_runs(original_runs: list[RichTextRun], text: str) -> list[RichTextRun]:
+    if not text:
+        return []
+    if not original_runs:
+        return [RichTextRun(text=text)]
+    if len(original_runs) == 1:
+        run = original_runs[0]
+        return [
+            RichTextRun(
+                text=text,
+                bold=run.bold,
+                italic=run.italic,
+                underline=run.underline,
+            )
+        ]
+
+    leading = text[: len(text) - len(text.lstrip())]
+    tokens = re.findall(r"\S+\s*", text)
+    if leading:
+        if tokens:
+            tokens[0] = leading + tokens[0]
+        else:
+            tokens = [leading]
+
+    result: list[RichTextRun] = []
+    cursor = 0
+    for index, run in enumerate(original_runs):
+        if cursor >= len(tokens):
+            break
+        if index == len(original_runs) - 1:
+            chunk = "".join(tokens[cursor:])
+            cursor = len(tokens)
+        else:
+            word_count = len(run.text.split())
+            if word_count == 0:
+                continue
+            chunk = "".join(tokens[cursor : cursor + word_count])
+            cursor += word_count
+        if chunk:
+            result.append(
+                RichTextRun(
+                    text=chunk,
+                    bold=run.bold,
+                    italic=run.italic,
+                    underline=run.underline,
+                )
+            )
+    if cursor < len(tokens):
+        result.append(RichTextRun(text="".join(tokens[cursor:])))
+    return result
+
+
+def _block_html(block: RichTextBlock) -> str:
+    if isinstance(block, RichTextParagraph):
+        attr = f' data-align="{block.alignment}"' if block.alignment != "left" else ""
+        return f"<p{attr}>{_render_runs(block.runs)}</p>"
+    tag = "ol" if block.ordered else "ul"
+    attr = f' data-align="{block.alignment}"' if block.alignment != "left" else ""
+    items = "".join(f"<li>{_render_runs(item.runs)}</li>" for item in block.items)
+    return f"<{tag}{attr}>{items}</{tag}>"
+
+
+def apply_plain_text_to_rich_text(original_html: str, new_plain: str) -> str:
+    if not original_html:
+        return new_plain
+    if not new_plain:
+        return ""
+    if rich_text_to_plain_text(original_html) == new_plain:
+        return original_html
+    if not _RICH_TAG_RE.search(original_html):
+        return new_plain
+
+    blocks = parse_rich_text(original_html)
+    lines = new_plain.splitlines()
+    line_index = 0
+    rendered_blocks: list[RichTextBlock] = []
+
+    for block in blocks:
+        if isinstance(block, RichTextParagraph):
+            while line_index < len(lines) and not lines[line_index].strip():
+                line_index += 1
+            if line_index >= len(lines):
+                continue
+            line = lines[line_index]
+            line_index += 1
+            rendered_blocks.append(
+                RichTextParagraph(
+                    alignment=block.alignment,
+                    runs=_distribute_runs(block.runs, line.strip()),
+                )
+            )
+        else:
+            list_lines: list[str] = []
+            while line_index < len(lines):
+                line = lines[line_index]
+                if not line.strip():
+                    line_index += 1
+                    continue
+                if not _LIST_ITEM_RE.match(line):
+                    break
+                list_lines.append(line)
+                line_index += 1
+            if not list_lines:
+                continue
+            template = block
+            rendered_items: list[RichTextListItem] = []
+            for index, raw_line in enumerate(list_lines):
+                match = _LIST_ITEM_RE.match(raw_line)
+                item_text = match.group(1).strip() if match else raw_line.strip()
+                item_template = (
+                    template.items[index]
+                    if index < len(template.items)
+                    else template.items[-1]
+                )
+                rendered_items.append(
+                    RichTextListItem(
+                        alignment=item_template.alignment,
+                        runs=_distribute_runs(item_template.runs, item_text),
+                    )
+                )
+            rendered_blocks.append(
+                RichTextList(
+                    ordered=block.ordered,
+                    alignment=block.alignment,
+                    items=rendered_items,
+                )
+            )
+
+    while line_index < len(lines) and not lines[line_index].strip():
+        line_index += 1
+    while line_index < len(lines):
+        line = lines[line_index].strip()
+        line_index += 1
+        if line:
+            rendered_blocks.append(RichTextParagraph(runs=[RichTextRun(text=line)]))
+
+    return "".join(_block_html(block) for block in rendered_blocks)

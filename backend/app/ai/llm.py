@@ -25,6 +25,7 @@ class LLMResult:
     prompt_tokens: int
     completion_tokens: int
     latency_ms: int
+    cached: bool = False
 
     @property
     def total_tokens(self) -> int:
@@ -32,11 +33,16 @@ class LLMResult:
 
     @property
     def cost_estimate(self) -> float:
-        prompt_cost = self.prompt_tokens / 1000 * settings.AI_COST_PER_1K_PROMPT
-        completion_cost = (
-            self.completion_tokens / 1000 * settings.AI_COST_PER_1K_COMPLETION
+        if self.cached:
+            return 0.0
+        from app.ai.pricing import llm_cost_eur
+
+        return llm_cost_eur(
+            self.provider,
+            self.model,
+            self.prompt_tokens,
+            self.completion_tokens,
         )
-        return round(prompt_cost + completion_cost, 6)
 
 
 @runtime_checkable
@@ -76,6 +82,9 @@ class OllamaChatProvider:
         max_tokens: int | None = None,
         json_mode: bool = False,
     ) -> LLMResult:
+        hard_cap = settings.LLM_HARD_MAX_TOKENS
+        requested = max_tokens or settings.LLM_MAX_TOKENS
+        effective_max = min(requested, hard_cap) if hard_cap > 0 else requested
         payload: dict[str, object] = {
             "model": self.model,
             "messages": [
@@ -85,7 +94,7 @@ class OllamaChatProvider:
             "stream": False,
             "options": {
                 "temperature": settings.LLM_TEMPERATURE,
-                "num_predict": max_tokens or settings.LLM_MAX_TOKENS,
+                "num_predict": effective_max,
             },
         }
         if json_mode:
@@ -161,10 +170,15 @@ class ExtractiveChatProvider:
         )
 
 
-def get_llm_provider() -> LLMProvider:
+def get_llm_provider(task: str | None = None) -> LLMProvider:
+    from app.ai.guards import resolve_task_model
+
     provider = settings.LLM_PROVIDER.lower()
     if provider == "ollama":
-        return OllamaChatProvider(host=settings.OLLAMA_HOST, model=settings.LLM_MODEL)
+        return OllamaChatProvider(
+            host=settings.OLLAMA_HOST,
+            model=resolve_task_model(task),
+        )
     if provider == "extractive":
         return ExtractiveChatProvider()
     raise ValueError(f"Unsupported LLM provider: {settings.LLM_PROVIDER}")

@@ -161,6 +161,9 @@ def create_report(
     compare_previous: bool,
     schedule_enabled: bool,
 ) -> Report:
+    from app.modules.billing import quotas
+
+    quotas.check_quota(db, organization_id, "reports", 1)
     _validate_sources(
         db,
         organization_id=organization_id,

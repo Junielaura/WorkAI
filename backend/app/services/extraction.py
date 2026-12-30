@@ -9,6 +9,7 @@ from pathlib import Path
 import docx
 import fitz  # PyMuPDF
 import openpyxl
+from docx.document import Document as DocxDocument
 
 from app.core.config import settings
 from app.core.errors import UnsupportedMediaTypeError
@@ -20,6 +21,7 @@ class ExtractedBlock:
     page_number: int | None = None
     sheet_name: str | None = None
     locator: str | None = None
+    from_ocr: bool = False
 
 
 # Mirrors PHOTO_MAX_BYTES in app/modules/cv/service.py (photo upload limit) — keep in sync.
@@ -64,7 +66,7 @@ def _extract_photo_pdf(path: Path) -> tuple[bytes, str] | None:
     return data, ext
 
 
-def _portrait_docx_media_parts(document: docx.Document) -> set[str]:
+def _portrait_docx_media_parts(document: DocxDocument) -> set[str]:
     """Partnames of inline shapes that are portrait (height > width); defensive."""
     portrait: set[str] = set()
     try:
@@ -139,10 +141,19 @@ def _extract_pdf(path: Path) -> list[ExtractedBlock]:
         for index, page in enumerate(document, start=1):
             native_text = _pdf_page_text(page).strip()
             text = native_text
+            used_ocr = False
             if not text:
                 text = _ocr_pdf_page(page)
+                used_ocr = bool(text)
             if text:
-                blocks.append(ExtractedBlock(text=text, page_number=index, locator=f"page {index}"))
+                blocks.append(
+                    ExtractedBlock(
+                        text=text,
+                        page_number=index,
+                        locator=f"page {index}",
+                        from_ocr=used_ocr,
+                    )
+                )
             # Page mixte : court texte natif + gros bloc image scanné -> OCR complémentaire.
             # Conditionné sur le natif (pas sur `text` OCRisé) : une page scannée
             # (natif vide) est OCRisée exactement une fois, ci-dessus.
@@ -166,6 +177,7 @@ def _extract_pdf(path: Path) -> list[ExtractedBlock]:
                                 text="\n".join(extra).strip(),
                                 page_number=index,
                                 locator=f"page {index} (ocr)",
+                                from_ocr=True,
                             )
                         )
     return blocks
@@ -433,7 +445,7 @@ def _extract_docx(path: Path) -> list[ExtractedBlock]:
 
 
 def _docx_textbox_blocks(
-    document: docx.Document, seen: set[str] | None = None
+    document: DocxDocument, seen: set[str] | None = None
 ) -> list[ExtractedBlock]:
     from docx.oxml.ns import qn
 
@@ -537,6 +549,7 @@ def _extract_image(path: Path) -> list[ExtractedBlock]:
                         text=text,
                         page_number=index,
                         locator=f"page {index} (ocr)",
+                        from_ocr=True,
                     )
                 )
     if not blocks:

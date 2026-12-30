@@ -1,3 +1,4 @@
+import { buildAdminQuery } from "@/lib/admin-helpers";
 import { clearSession, getSession, updateTokens } from "@/lib/auth";
 
 export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
@@ -116,6 +117,7 @@ export type MeResponse = {
     full_name: string | null;
     is_active: boolean;
     is_superuser: boolean;
+    is_platform_admin: boolean;
     created_at: string;
   };
   memberships: MembershipSummary[];
@@ -219,6 +221,22 @@ export type MarketplaceItem = {
   steps: WorkflowStep[];
 };
 
+export type MarketplaceListing = MarketplaceItem & {
+  organization_id: string;
+  created_by: string;
+  updated_by: string;
+  status: string;
+  version: number;
+  rejection_reason: string | null;
+  reviewed_by: string | null;
+  reviewed_at: string | null;
+  submitted_at: string | null;
+  published_at: string | null;
+  previous_version_id: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
 export type Connector = {
   id: string;
   name: string;
@@ -228,6 +246,12 @@ export type Connector = {
   created_by: string;
   created_at: string;
   updated_at: string;
+};
+
+export type ConnectorTestResult = {
+  ok: boolean;
+  result: Record<string, unknown> | null;
+  error: string | null;
 };
 
 export type ActivityEvent = {
@@ -243,13 +267,19 @@ export type ActivityEvent = {
 export type ActivityList = { items: ActivityEvent[]; total: number };
 
 export type Prediction = {
+  id: string | null;
+  values: number[];
+  horizon: number;
   forecast: number[];
   slope: number;
   intercept: number;
   r2: number;
   trend: "up" | "down" | "flat";
   anomaly_indices: number[];
+  created_at: string | null;
 };
+
+export type PredictionList = { items: Prediction[]; total: number };
 
 export type SandboxStats = {
   count: number;
@@ -281,7 +311,188 @@ export type BillingUsage = {
     remaining: number | null;
     unit: string | null;
   }[];
-  credits: { balance: number };
+  over_quota: boolean;
+  over_quota_features: string[];
+  credits: {
+    balance: number;
+    monthly_balance: number;
+    pack_balance: number;
+    period_start: string | null;
+  };
+};
+
+export type CreditPack = {
+  code: string;
+  name: string;
+  credits: number;
+  price_eur: number;
+  currency: string;
+};
+
+export type PackPurchase = {
+  pack: CreditPack;
+  credits_added: number;
+  payment_reference: string;
+  status: string;
+  checkout_url: string | null;
+  balance: number;
+  monthly_balance: number;
+  pack_balance: number;
+};
+
+export type CreditTransaction = {
+  id: string;
+  amount: number;
+  reason: string;
+  created_by: string | null;
+  created_at: string;
+  kind: string;
+  cost_eur: number;
+  balance_after: number | null;
+  reference: string | null;
+  meta: Record<string, unknown> | null;
+};
+
+export type PaymentStatus = {
+  id: string;
+  reference: string;
+  provider: string;
+  kind: string;
+  status: string;
+  provider_reference: string | null;
+  amount_cents: number;
+  currency: string;
+  plan_code: string | null;
+  pack_code: string | null;
+  credits: number | null;
+  checkout_url: string | null;
+  paid_at: string | null;
+  created_at: string;
+};
+
+export type PlanFeature = {
+  key: string;
+  label: string;
+  limit_value: number | null;
+  unit: string | null;
+  sort_order: number;
+};
+
+export type PlanDefinition = {
+  id: string;
+  code: string;
+  name: string;
+  description: string | null;
+  price_monthly: number;
+  currency: string;
+  features: PlanFeature[];
+};
+
+export type AdminPlan = PlanDefinition & {
+  is_public: boolean;
+  is_active: boolean;
+  sort_order: number;
+  is_customized: boolean;
+  subscriber_count: number;
+  created_at: string;
+  updated_at: string;
+};
+
+export type AdminPlanFeaturePayload = {
+  key: string;
+  label: string;
+  limit_value: number | null;
+  unit: string | null;
+  sort_order: number;
+};
+
+export type AdminPlanPayload = {
+  code: string;
+  name: string;
+  description?: string | null;
+  price_monthly: number;
+  currency: string;
+  is_public: boolean;
+  is_active: boolean;
+  sort_order: number;
+  features: AdminPlanFeaturePayload[];
+};
+
+export type AdminPlanUpdatePayload = Partial<
+  Omit<AdminPlanPayload, "code"> & { code: string }
+>;
+
+export type AdminSubscription = {
+  id: string;
+  status: string;
+  started_at: string;
+  current_period_end: string | null;
+  plan: PlanDefinition;
+  plan_snapshot: PlanDefinition | null;
+  payment_reference: string | null;
+  payment_status: string | null;
+  checkout_url: string | null;
+};
+
+export type AuditLogItem = {
+  id: string;
+  organization_id: string | null;
+  actor_id: string | null;
+  actor_email: string | null;
+  actor_name: string | null;
+  action: string;
+  resource_type: string;
+  resource_id: string | null;
+  result: string;
+  meta: Record<string, unknown>;
+  created_at: string;
+};
+
+export type AuditLogList = { items: AuditLogItem[]; total: number };
+
+export type AuditLogQuery = {
+  limit?: number;
+  offset?: number;
+  action?: string;
+  resource_type?: string;
+  result?: string;
+  actor_id?: string;
+  q?: string;
+  date_from?: string;
+  date_to?: string;
+};
+
+export type AdminInvoice = {
+  id: string;
+  organization_id: string;
+  payment_id: string;
+  provider: string;
+  number: string;
+  provider_invoice_id: string | null;
+  status: string;
+  amount_cents: number;
+  currency: string;
+  description: string | null;
+  issued_at: string;
+  paid_at: string | null;
+  meta: Record<string, unknown> | null;
+  created_at: string;
+  payment_reference: string | null;
+  payment_kind: string | null;
+  payment_status: string | null;
+  plan_code: string | null;
+  pack_code: string | null;
+};
+
+export type AdminInvoiceList = { items: AdminInvoice[]; total: number };
+
+export type AdminInvoiceQuery = {
+  limit?: number;
+  offset?: number;
+  status?: string;
+  q?: string;
+  date_from?: string;
+  date_to?: string;
 };
 
 export type Member = {
@@ -1267,6 +1478,44 @@ export const api = {
       method: "POST",
     });
   },
+  listOwnMarketplaceListings() {
+    return request<MarketplaceListing[]>("/api/v1/marketplace/listings");
+  },
+  createMarketplaceListing(payload: {
+    name: string;
+    description: string;
+    category: string;
+    steps: WorkflowStep[];
+  }) {
+    return request<MarketplaceListing>("/api/v1/marketplace/listings", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+  submitMarketplaceListing(listingId: string) {
+    return request<MarketplaceListing>(`/api/v1/marketplace/listings/${listingId}/submit`, {
+      method: "POST",
+    });
+  },
+  publishMarketplaceListing(listingId: string) {
+    return request<MarketplaceListing>(`/api/v1/marketplace/listings/${listingId}/publish`, {
+      method: "POST",
+    });
+  },
+  listMarketplaceModerationQueue() {
+    return request<MarketplaceListing[]>("/api/v1/marketplace/moderation/queue");
+  },
+  approveMarketplaceListing(listingId: string) {
+    return request<MarketplaceListing>(`/api/v1/marketplace/moderation/${listingId}/approve`, {
+      method: "POST",
+    });
+  },
+  rejectMarketplaceListing(listingId: string, reason: string) {
+    return request<MarketplaceListing>(`/api/v1/marketplace/moderation/${listingId}/reject`, {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    });
+  },
   listConnectors() {
     return request<Connector[]>("/api/v1/connectors");
   },
@@ -1282,6 +1531,11 @@ export const api = {
       body: JSON.stringify(payload),
     });
   },
+  testConnector(connectorId: string) {
+    return request<ConnectorTestResult>(`/api/v1/connectors/${connectorId}/test`, {
+      method: "POST",
+    });
+  },
   deleteConnector(connectorId: string) {
     return request<void>(`/api/v1/connectors/${connectorId}`, { method: "DELETE" });
   },
@@ -1294,6 +1548,11 @@ export const api = {
       body: JSON.stringify({ values, horizon }),
     });
   },
+  listPredictionHistory(limit = 20, offset = 0) {
+    return request<PredictionList>(
+      `/api/v1/capabilities/predict/history?limit=${limit}&offset=${offset}`,
+    );
+  },
   sandbox(values: number[]) {
     return request<SandboxStats>("/api/v1/capabilities/sandbox", {
       method: "POST",
@@ -1302,6 +1561,70 @@ export const api = {
   },
   getBillingUsage() {
     return request<BillingUsage>("/api/v1/billing/usage");
+  },
+  getPaymentProvider() {
+    return request<{ provider: string }>("/api/v1/billing/payment-provider");
+  },
+  listCreditPacks() {
+    return request<CreditPack[]>("/api/v1/billing/credits/packs");
+  },
+  listCreditTransactions() {
+    return request<CreditTransaction[]>("/api/v1/billing/credits/transactions");
+  },
+  purchaseCreditPack(packCode: string) {
+    return request<PackPurchase>(`/api/v1/billing/credits/packs/${packCode}/purchase`, {
+      method: "POST",
+    });
+  },
+  getPayment(reference: string) {
+    return request<PaymentStatus>(
+      `/api/v1/billing/payments/${encodeURIComponent(reference)}`,
+    );
+  },
+  listAdminPlans() {
+    return request<AdminPlan[]>("/api/v1/admin/plans");
+  },
+  createAdminPlan(payload: AdminPlanPayload) {
+    return request<AdminPlan>("/api/v1/admin/plans", { method: "POST", body: payload });
+  },
+  updateAdminPlan(planId: string, payload: AdminPlanUpdatePayload) {
+    return request<AdminPlan>(`/api/v1/admin/plans/${planId}`, {
+      method: "PATCH",
+      body: payload,
+    });
+  },
+  getAdminSubscription() {
+    return request<AdminSubscription>("/api/v1/admin/subscription");
+  },
+  assignAdminSubscription(planCode: string) {
+    return request<AdminSubscription>("/api/v1/admin/subscription", {
+      method: "PUT",
+      body: { plan_code: planCode },
+    });
+  },
+  listAdminAuditLogs(params: AuditLogQuery = {}) {
+    return request<AuditLogList>(`/api/v1/admin/audit-logs${buildAdminQuery(params)}`);
+  },
+  exportAdminAuditLogs(params: Omit<AuditLogQuery, "limit" | "offset"> = {}, format: "csv" | "json" = "csv") {
+    return authenticatedBlob(
+      `/api/v1/admin/audit-logs/export${buildAdminQuery({ ...params, format })}`,
+    );
+  },
+  listAdminInvoices(params: AdminInvoiceQuery = {}) {
+    return request<AdminInvoiceList>(`/api/v1/admin/invoices${buildAdminQuery(params)}`);
+  },
+  getAdminInvoice(invoiceId: string) {
+    return request<AdminInvoice>(`/api/v1/admin/invoices/${invoiceId}`);
+  },
+  exportAdminInvoices(params: Omit<AdminInvoiceQuery, "limit" | "offset"> = {}, format: "csv" | "json" = "csv") {
+    return authenticatedBlob(
+      `/api/v1/admin/invoices/export${buildAdminQuery({ ...params, format })}`,
+    );
+  },
+  exportAdminInvoice(invoiceId: string, format: "csv" | "json" = "csv") {
+    return authenticatedBlob(
+      `/api/v1/admin/invoices/${invoiceId}/export${buildAdminQuery({ format })}`,
+    );
   },
   listTasks(params: { status?: string; assigneeId?: string; q?: string } = {}) {
     const search = new URLSearchParams();

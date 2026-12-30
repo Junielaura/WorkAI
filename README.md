@@ -30,8 +30,9 @@ isolation multi-tenant et permissions côté serveur.
   avec idempotence.
 - **Monétisation** : offres publiques en base, abonnement Free automatique, quotas, crédits
   et historique de consommation. Change de plan via API, ajustement automatique des quotas
-  et du solde de crédits. Provider de paiement abstraite (Mock par défaut, extensible vers
-  Stripe ou autre via `BILLING_PROVIDER`).
+  et du solde de crédits. Le provider Mock simule le paiement en développement; Stripe Checkout
+  et la confirmation par webhook sont disponibles avec `BILLING_PROVIDER=stripe` et la
+  configuration des secrets/prix.
 - **Capacités** : Knowledge Hub, prévisions et anomalies déterministes, sandbox statistique,
   Marketplace de workflows, connecteurs, centre d'activité.
 - **Exploitation** : `/health`, `/metrics`, logs JSON, audit, scripts de sauvegarde/restauration,

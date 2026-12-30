@@ -13,6 +13,9 @@
 Toutes les permissions sont vérifiées **côté serveur** via `require_permission`. L'interface ne
 fait que masquer les actions interdites.
 
+La page **Administration** présente trois sections : offres et abonnements, journal d'audit,
+factures. La gestion des membres reste dans **Paramètres**.
+
 ## Gérer les membres
 
 1. L'utilisateur doit d'abord créer son compte sur `/register`.
@@ -34,27 +37,40 @@ pour un compte existant.
   Le solde de crédits IA est ajusté en fonction des caractéristiques de la nouvelle offre.
 - `POST /api/v1/billing/credits/consume` débite des crédits (usage système ou administrateur).
 - `GET /api/v1/billing/credits/transactions` affiche l'historique.
-- `GET /api/v1/billing/payment-provider` retourne le fournisseur de paiement actif
-  (par défaut `Mock`, configurable via `BILLING_PROVIDER`).
+- `GET /api/v1/billing/payment-provider` retourne le fournisseur actif. `Mock` simule un paiement
+  réussi en développement. `Stripe` crée une session Checkout et attend la confirmation signée
+  du webhook avant d'appliquer le paiement.
+- Pour activer Stripe, configurez `BILLING_PROVIDER=stripe`, `STRIPE_SECRET_KEY`,
+  `STRIPE_WEBHOOK_SECRET` et les identifiants `STRIPE_PRICE_*` des offres.
+- Le webhook public est `POST /api/v1/billing/webhooks/stripe`. Configurez dans Stripe les
+  événements de fin de Checkout nécessaires au règlement des packs de crédits et changements
+  d'offre.
 
-Le paiement en ligne n'est pas connecté à un prestataire : les offres et abonnements sont gérés
-en base, sans capture de carte bancaire.
+Le mode Mock ne débite aucune carte et attribue immédiatement le résultat simulé. Vérifiez le
+fournisseur actif avant toute démonstration. L'intégration Stripe ne constitue pas une facture
+fiscale et ne prend pas en charge les autres prestataires ou le mobile money.
 
 ## Connecteurs
 
 Menu **Connecteurs**. Types disponibles : `webhook`, `http`, `csv`, `manual`.
 
-- La configuration est un objet JSON stocké tel quel.
-- Ne stockez pas de secrets en clair : utilisez des références à des variables d'environnement.
-- Les connecteurs sont des déclarations de configuration ; aucun appel sortant automatique n'est
-  exécuté dans cette version.
+- Les connecteurs `http` et `webhook` peuvent être testés à la demande depuis leur page. Les
+  domaines privés et loopback sont bloqués, sauf autorisation explicite via
+  `CONNECTOR_ALLOWED_HOSTS`.
+- Les connecteurs `csv` et `manual` sont des configurations; leur test HTTP ne s'applique pas.
+- Aucun appel sortant automatique n'est déclenché à la création d'un connecteur.
+- Les secrets de configuration doivent rester des références à des variables d'environnement;
+  le stockage chiffré OAuth n'est pas encore implémenté.
 
 ## Workflows et modèles
 
 1. **Automations** : créez un workflow (tâche et/ou notification), validez-le, simulez-le,
    publiez-le puis exécutez-le.
 2. Une clé d'idempotence empêche de rejouer deux fois la même exécution.
-3. **Marketplace** : installez un modèle, il arrive en brouillon dans Automations.
+3. **Marketplace** : les annonces persistées passent par brouillon, soumission, modération et
+   publication. Un membre peut créer et soumettre une annonce; seuls les modérateurs plateforme
+   peuvent l'approuver ou la rejeter. Les modèles du catalogue s'installent en brouillon dans
+   Automations et doivent être validés et publiés avant exécution.
 
 Les workflows sont déclenchés manuellement. La planification automatique (cron) n'est pas encore
 activée.

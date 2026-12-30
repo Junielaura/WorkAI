@@ -2,6 +2,7 @@ import uuid
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, Response, status
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.deps import OrgContext, require_permission
@@ -11,7 +12,7 @@ from app.db.session import get_db
 from app.modules.audit import service as audit_service
 from app.modules.capabilities import service
 from app.modules.capabilities.analysis import describe, linear_forecast
-from app.modules.capabilities.models import Connector
+from app.modules.capabilities.models import Connector, PredictAnalysis
 from app.modules.capabilities.schemas import (
     ActivityList,
     ActivityOut,
@@ -25,10 +26,26 @@ from app.modules.capabilities.schemas import (
     KnowledgeUpdate,
     MarketplaceItem,
     PredictionOut,
+    PredictionList,
     PublicSandboxRequest,
     SandboxOut,
     SeriesRequest,
 )
+
+
+def _mask_connector_config(config: Any) -> dict[str, Any]:
+    """Mask sensitive fields in connector config for UI display."""
+    if not isinstance(config, dict):
+        return {}
+    sensitive_prefixes = ("api_key", "auth_token", "password", "secret", "token")
+    masked: dict[str, Any] = {}
+    for key, value in config.items():
+        key_lower = key.lower()
+        if key_lower in sensitive_prefixes and isinstance(value, str):
+            masked[key] = "••••••••"
+        else:
+            masked[key] = value
+    return masked
 from app.services.http_connector import execute_http_connector
 
 public_router = APIRouter()
@@ -52,11 +69,72 @@ def predict(
     payload: SeriesRequest,
     ctx: Annotated[OrgContext, Depends(require_permission(Permission.DASHBOARD_READ))],
 ) -> PredictionOut:
-    del ctx
     try:
-        return PredictionOut(**linear_forecast(payload.values, payload.horizon))
+        result = linear_forecast(payload.values, payload.horizon)
+        analysis = PredictAnalysis(
+            organization_id=ctx.organization.id,
+            created_by=ctx.user.id,
+            values=payload.values,
+            forecast=result["forecast"],
+            anomaly_indices=result["anomaly_indices"],
+            horizon=payload.horizon,
+            slope=result["slope"],
+            intercept=result["intercept"],
+            r2=result["r2"],
+            trend=result["trend"],
+        )
+        ctx.db.add(analysis)
+        ctx.db.flush()
+        ctx.db.refresh(analysis)
+        audit_service.record(
+            ctx.db,
+            action="forecast.create",
+            resource_type="predict_analysis",
+            resource_id=str(analysis.id),
+            organization_id=ctx.organization.id,
+            actor_id=ctx.user.id,
+            meta={"horizon": payload.horizon, "input_count": len(payload.values)},
+        )
+        return PredictionOut(
+            **result,
+            id=analysis.id,
+            values=payload.values,
+            horizon=payload.horizon,
+            created_at=analysis.created_at,
+        )
     except ValueError as exc:
         raise AppError(str(exc)) from exc
+
+
+@router.get("/predict/history", response_model=PredictionList)
+def prediction_history(
+    ctx: Annotated[OrgContext, Depends(require_permission(Permission.DASHBOARD_READ))],
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> PredictionList:
+    base = select(PredictAnalysis).where(
+        PredictAnalysis.organization_id == ctx.organization.id
+    )
+    total = int(ctx.db.execute(select(func.count()).select_from(base.subquery())).scalar_one())
+    rows = ctx.db.execute(
+        base.order_by(PredictAnalysis.created_at.desc()).limit(limit).offset(offset)
+    ).scalars().all()
+    items = [
+        PredictionOut(
+            id=row.id,
+            values=row.values,
+            horizon=row.horizon,
+            forecast=row.forecast,
+            slope=row.slope,
+            intercept=row.intercept,
+            r2=row.r2,
+            trend=row.trend,
+            anomaly_indices=row.anomaly_indices,
+            created_at=row.created_at,
+        )
+        for row in rows
+    ]
+    return PredictionList(items=items, total=total)
 
 
 @router.post("/sandbox", response_model=SandboxOut)
@@ -153,8 +231,19 @@ def delete_article(
 def list_marketplace(
     ctx: Annotated[OrgContext, Depends(require_permission(Permission.WORKFLOW_READ))],
 ) -> list[MarketplaceItem]:
-    del ctx
-    return [MarketplaceItem(**item) for item in service.MARKETPLACE]
+    from app.modules.marketplace import service as marketplace_service
+
+    listings = marketplace_service.list_published_listings(ctx.db)
+    return [
+        MarketplaceItem(
+            id=str(item.id),
+            name=item.name,
+            description=item.description,
+            category=item.category,
+            steps=item.steps,
+        )
+        for item in listings
+    ]
 
 
 @marketplace_router.post(
@@ -166,22 +255,20 @@ def install_marketplace_item(
     item_id: str,
     ctx: Annotated[OrgContext, Depends(require_permission(Permission.WORKFLOW_WRITE))],
 ) -> Any:
-    from app.modules.workflows import service as workflows_service
+    import uuid
+
+    from app.modules.marketplace import service as marketplace_service
     from app.modules.workflows.schemas import WorkflowOut
 
-    template = next((item for item in service.MARKETPLACE if item["id"] == item_id), None)
-    if template is None:
-        raise NotFoundError("Marketplace item not found")
-    workflow = workflows_service.create_workflow(
+    try:
+        listing_id = uuid.UUID(item_id)
+    except ValueError as exc:
+        raise NotFoundError("Marketplace item not found") from exc
+    workflow = marketplace_service.install_listing(
         ctx.db,
         organization_id=ctx.organization.id,
-        user_id=ctx.user.id,
-        data={
-            "name": template["name"],
-            "description": template["description"],
-            "trigger_type": "manual",
-            "steps": template["steps"],
-        },
+        actor_id=ctx.user.id,
+        listing_id=listing_id,
     )
     audit_service.record(
         ctx.db,
@@ -199,10 +286,23 @@ def install_marketplace_item(
 def list_connectors(
     ctx: Annotated[OrgContext, Depends(require_permission(Permission.ORG_READ))],
 ) -> list[ConnectorOut]:
-    return [
-        ConnectorOut.model_validate(item)
-        for item in service.list_connectors(ctx.db, ctx.organization.id)
-    ]
+    connectors = service.list_connectors(ctx.db, ctx.organization.id)
+    result = []
+    for connector in connectors:
+        config_masked = _mask_connector_config(connector.config)
+        result.append(
+            ConnectorOut(
+                id=connector.id,
+                name=connector.name,
+                kind=connector.kind,
+                config=config_masked,
+                status=connector.status,
+                created_by=connector.created_by,
+                created_at=connector.created_at,
+                updated_at=connector.updated_at,
+            )
+        )
+    return result
 
 
 @connectors_router.post("", response_model=ConnectorOut, status_code=status.HTTP_201_CREATED)
@@ -226,7 +326,17 @@ def create_connector(
         actor_id=ctx.user.id,
         meta={"kind": connector.kind},
     )
-    return ConnectorOut.model_validate(connector)
+    config_masked = _mask_connector_config(connector.config)
+    return ConnectorOut(
+        id=connector.id,
+        name=connector.name,
+        kind=connector.kind,
+        config=config_masked,
+        status=connector.status,
+        created_by=connector.created_by,
+        created_at=connector.created_at,
+        updated_at=connector.updated_at,
+    )
 
 
 @connectors_router.patch("/{connector_id}", response_model=ConnectorOut)
@@ -249,7 +359,17 @@ def update_connector(
         organization_id=ctx.organization.id,
         actor_id=ctx.user.id,
     )
-    return ConnectorOut.model_validate(connector)
+    config_masked = _mask_connector_config(connector.config)
+    return ConnectorOut(
+        id=connector.id,
+        name=connector.name,
+        kind=connector.kind,
+        config=config_masked,
+        status=connector.status,
+        created_by=connector.created_by,
+        created_at=connector.created_at,
+        updated_at=connector.updated_at,
+    )
 
 
 @connectors_router.post("/{connector_id}/test", response_model=ConnectorTestOut)
@@ -260,6 +380,8 @@ async def test_connector(
     connector = service.get_connector(
         ctx.db, organization_id=ctx.organization.id, connector_id=connector_id
     )
+    if connector.status != "active":
+        raise AppError("Activez le connecteur avant de le tester.")
     if connector.kind not in {"http", "webhook"}:
         raise AppError("Ce type de connecteur ne réalise pas d'appel HTTP sortant.")
     try:

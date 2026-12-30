@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { cn } from "@/lib/utils";
 
 import {
   Button,
@@ -13,7 +14,7 @@ import {
 import { diffLines } from "@/lib/cv-editor-helpers";
 import type { AiSuggestResult } from "@/lib/cv-api";
 import { richTextToPlainText } from "@/lib/rich-text";
-import { cn } from "@/lib/utils";
+import { buildExperiencePatch } from "@/lib/cv-editor-helpers";
 
 export type SuggestionDiffModalProps = {
   original: string;
@@ -23,7 +24,7 @@ export type SuggestionDiffModalProps = {
   onApply: (text: string) => void;
   onClose: () => void;
   onRegenerate?: () => void;
-  onApplyExperience?: (description: string, achievements: string[]) => void;
+  onApplyExperience?: (patch: { description?: string; achievements?: string[] } | null) => void;
 };
 
 function DiffLines({ before, after }: { before: string; after: string }) {
@@ -61,6 +62,9 @@ export function SuggestionDiffModal({
     variants.length > 0 ? variants[Math.min(variantIndex, variants.length - 1)] : suggestion.text;
   const plainOriginal = richTextToPlainText(original);
   const plainDisplayText = richTextToPlainText(displayText);
+
+  const experiencePatch = buildExperiencePatch(suggestion.description, suggestion.achievements);
+  const hasExperienceToApply = experiencePatch !== null;
 
   return (
     <div
@@ -128,10 +132,15 @@ export function SuggestionDiffModal({
                   ))}
                 </ul>
               ) : null}
-              {onApplyExperience ? (
-                <Button onClick={() => onApplyExperience(suggestion.description ?? "", suggestion.achievements ?? [])}>
+              {onApplyExperience && hasExperienceToApply ? (
+                <Button onClick={() => onApplyExperience(experiencePatch)}>
                   Utiliser l&apos;expérience
                 </Button>
+              ) : null}
+              {onApplyExperience && !hasExperienceToApply ? (
+                <p className="text-sm text-muted capitalize">
+                  Aucune expérience à appliquer pour cette variante
+                </p>
               ) : null}
             </div>
           ) : null}

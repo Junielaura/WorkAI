@@ -1,6 +1,6 @@
 "use client";
 
-import { Bot, Loader2, MessageSquarePlus, Mic, MicOff, Send, Trash2 } from "lucide-react";
+import { Bot, Loader2, MessageSquarePlus, Mic, MicOff, Send, Trash2, Volume2, VolumeX } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
@@ -214,6 +214,7 @@ export default function AssistantPage() {
       </div>
 
       {error ? <Alert variant="danger">{error}</Alert> : null}
+      {voice.error ? <Alert variant="danger">{voice.error}</Alert> : null}
 
       <div className="grid gap-4 lg:grid-cols-[300px_1fr]">
         <Card className="h-fit">
@@ -359,6 +360,20 @@ export default function AssistantPage() {
                       <p className="text-[11px] text-muted">
                         {message.provider} · {message.model} · {message.latency_ms} ms
                       </p>
+                    ) : null}
+                    {message.role === "assistant" && voice.synthesisSupported ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() =>
+                          voice.speaking ? voice.stopSpeaking() : voice.speak(message.content)
+                        }
+                        aria-label={voice.speaking ? "Arrêter la lecture vocale" : "Lire la réponse à voix haute"}
+                      >
+                        {voice.speaking ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+                        {voice.speaking ? "Arrêter la lecture" : "Écouter"}
+                      </Button>
                     ) : null}
                   </div>
                 </div>

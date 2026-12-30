@@ -22,6 +22,8 @@ celery_app.conf.update(
     task_acks_late=True,
     worker_prefetch_multiplier=1,
     task_default_queue="default",
+    task_time_limit=settings.CELERY_TASK_TIME_LIMIT_SECONDS,
+    task_soft_time_limit=max(1, settings.CELERY_TASK_TIME_LIMIT_SECONDS - 30),
     beat_schedule={
         "run-due-reports": {
             "task": "smartwork.reports.run_due",

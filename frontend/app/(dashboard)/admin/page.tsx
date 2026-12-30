@@ -7,34 +7,34 @@ import { useEffect, useState } from "react";
 import { Badge, Card, CardContent, CardHeader, CardTitle } from "@/components/ui";
 import { getSession } from "@/lib/auth";
 
+const memberItem = {
+  title: "Membres et rôles",
+  description: "Ajoutez des comptes existants et gérez leurs rôles.",
+  icon: Users,
+  href: "/settings",
+};
+
 const items = [
   {
-    title: "Membres et rôles",
-    description: "Invitez des collaborateurs et ajustez leurs permissions.",
-    icon: Users,
-    href: "/settings",
+    title: "Offres et abonnements",
+    description: "Gérez les offres et consultez l’abonnement de l’organisation.",
+    icon: CreditCard,
+    href: "/admin/plans",
     available: true,
   },
   {
-    title: "Offres et abonnements",
-    description: "Configurez les plans, tarifs et quotas facturables.",
-    icon: CreditCard,
-    href: "#",
-    available: false,
-  },
-  {
     title: "Journal d'audit",
-    description: "Consultez les actions sensibles et leur auteur.",
+    description: "Filtrez et exportez les actions sensibles de l’organisation.",
     icon: ShieldCheck,
-    href: "#",
-    available: false,
+    href: "/admin/audit",
+    available: true,
   },
   {
-    title: "Journaux et factures",
-    description: "Exportez les évènements et les factures de l'organisation.",
+    title: "Factures",
+    description: "Consultez et exportez les factures enregistrées.",
     icon: ScrollText,
-    href: "#",
-    available: false,
+    href: "/admin/invoices",
+    available: true,
   },
 ];
 
@@ -76,11 +76,21 @@ export default function AdminPage() {
           <Badge variant="violet">Owner / Admin</Badge>
         </div>
         <p className="mt-1 text-sm text-muted">
-          Pilotez les accès, les offres et la conformité de votre organisation.
+          Gérez les offres, les journaux d’audit et les factures de l’organisation.
         </p>
       </div>
 
-      <div className="grid gap-4 sm:grid-cols-2">
+      <Link href={memberItem.href} className="flex items-center gap-3 rounded-xl border border-border bg-surface p-4 transition hover:border-blue/40 hover:shadow-lifted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue">
+        <span className="grid h-10 w-10 shrink-0 place-items-center rounded-lg bg-background">
+          <Users className="h-5 w-5 text-blue" />
+        </span>
+        <span>
+          <span className="block font-medium">{memberItem.title}</span>
+          <span className="mt-1 block text-sm text-muted">{memberItem.description}</span>
+        </span>
+      </Link>
+
+      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
         {items.map((item) => {
           const Icon = item.icon;
           const content = (
@@ -114,8 +124,8 @@ export default function AdminPage() {
       </div>
 
       <p className="text-xs text-muted">
-        La gestion des offres, de l&apos;audit et de la facturation sera ajoutée dans un lot
-        dédié. Les prix et quotas seront administrés en base, jamais codés dans l&apos;interface.
+        Les offres, quotas, évènements d&apos;audit et factures sont administrés en base
+        et via les API d&apos;administration de votre organisation.
       </p>
     </div>
   );

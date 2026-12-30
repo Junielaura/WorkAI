@@ -1,7 +1,7 @@
 "use client";
 
 import { Brain, Loader2, TrendingDown, TrendingUp } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { Alert, Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, Label } from "@/components/ui";
 import { ApiError, api, type Prediction, type SandboxStats } from "@/lib/api";
@@ -10,6 +10,7 @@ export default function IntelligencePage() {
   const [values, setValues] = useState("120, 135, 128, 160, 172");
   const [horizon, setHorizon] = useState("3");
   const [prediction, setPrediction] = useState<Prediction | null>(null);
+  const [history, setHistory] = useState<Prediction[]>([]);
   const [stats, setStats] = useState<SandboxStats | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -20,13 +21,20 @@ export default function IntelligencePage() {
       .map((value) => Number(value.replace(",", ".")))
       .filter((value) => Number.isFinite(value));
 
+  useEffect(() => {
+    api.listPredictionHistory().then((result) => setHistory(result.items)).catch(() => undefined);
+  }, []);
+
   async function predict(event: React.FormEvent) {
     event.preventDefault();
     setBusy(true);
     setError(null);
     try {
       const numbers = parsed();
-      setPrediction(await api.predict(numbers, Number(horizon) || 3));
+      const result = await api.predict(numbers, Number(horizon) || 3);
+      setPrediction(result);
+      const saved = await api.listPredictionHistory();
+      setHistory(saved.items);
       setStats(await api.sandbox(numbers));
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Analyse impossible.");
@@ -131,6 +139,36 @@ export default function IntelligencePage() {
           ) : null}
         </div>
       ) : null}
+
+      <section className="space-y-3" aria-labelledby="prediction-history-heading">
+        <div className="flex items-baseline justify-between gap-3">
+          <h2 id="prediction-history-heading" className="text-lg font-semibold">Historique des prévisions</h2>
+          <span className="text-xs text-muted">Enregistré dans l’organisation courante</span>
+        </div>
+        {history.length === 0 ? (
+          <Card><CardContent className="py-6 text-sm text-muted">Aucune analyse enregistrée.</CardContent></Card>
+        ) : (
+          <div className="space-y-2">
+            {history.map((item) => (
+              <Card key={item.id ?? `${item.created_at}-${item.forecast.join(",")}`}>
+                <CardContent className="flex flex-wrap items-center justify-between gap-3 py-3 text-sm">
+                  <div>
+                    <p className="font-medium">{item.values.join(" · ")} → {item.forecast.join(" · ")}</p>
+                    <p className="mt-1 text-xs text-muted">
+                      Horizon {item.horizon} · tendance {item.trend === "up" ? "hausse" : item.trend === "down" ? "baisse" : "stable"} · R² {item.r2}
+                    </p>
+                  </div>
+                  {item.created_at ? (
+                    <time className="text-xs text-muted" dateTime={item.created_at}>
+                      {new Date(item.created_at).toLocaleString("fr-FR")}
+                    </time>
+                  ) : null}
+                </CardContent>
+              </Card>
+            ))}
+          </div>
+        )}
+      </section>
     </div>
   );
 }

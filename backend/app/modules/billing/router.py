@@ -1,18 +1,22 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy.orm import Session
 
 from app.core.deps import OrgContext, get_org_context, require_permission
 from app.core.errors import NotFoundError
 from app.core.permissions import Permission
 from app.db.session import get_db
-from app.modules.billing import service
+from app.modules.billing import credits as credits_service
+from app.modules.billing import payments, service
 from app.modules.billing.payment_provider import get_payment_provider
 from app.modules.billing.schemas import (
     CreditBalanceOut,
     CreditConsumeRequest,
+    CreditPackOut,
     CreditTransactionOut,
+    PackPurchaseOut,
+    PaymentOut,
     PlanChangeRequest,
     PlanOut,
     SubscriptionOut,
@@ -21,6 +25,16 @@ from app.modules.billing.schemas import (
 
 public_router = APIRouter()
 router = APIRouter()
+
+
+@public_router.get("/credits/packs", response_model=list[CreditPackOut])
+def list_credit_packs(
+    db: Annotated[Session, Depends(get_db)],
+) -> list[CreditPackOut]:
+    return [
+        CreditPackOut.model_validate(pack)
+        for pack in credits_service.list_credit_packs(db)
+    ]
 
 
 @public_router.get("/public", response_model=list[PlanOut])
@@ -37,7 +51,7 @@ def current_subscription(
     subscription = service.get_subscription(ctx.db, ctx.organization.id)
     if subscription is None:
         raise NotFoundError("No subscription for this organization")
-    return SubscriptionOut.model_validate(subscription)
+    return SubscriptionOut.model_validate(service.subscription_out(subscription))
 
 
 @router.get("/usage", response_model=UsageSummaryOut)
@@ -58,8 +72,41 @@ def change_plan(
         ctx.db,
         organization_id=ctx.organization.id,
         plan_code=payload.plan_code,
+        user_id=ctx.user.id,
     )
-    return SubscriptionOut.model_validate(subscription)
+    return SubscriptionOut.model_validate(service.subscription_out(subscription))
+
+
+@public_router.post("/webhooks/{provider}")
+async def payment_webhook(
+    provider: str,
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+) -> dict[str, str]:
+    payload = await request.body()
+    signature = request.headers.get("stripe-signature")
+    payments.process_webhook(
+        db,
+        provider=provider,
+        payload=payload,
+        signature=signature,
+    )
+    db.commit()
+    return {"status": "ok"}
+
+
+@router.get("/payments/{reference}", response_model=PaymentOut)
+@router.get("/payments/{reference}/status", response_model=PaymentOut)
+def payment_status(
+    reference: str,
+    ctx: Annotated[OrgContext, Depends(require_permission(Permission.BILLING_READ))],
+) -> PaymentOut:
+    payment = payments.get_payment(
+        ctx.db,
+        organization_id=ctx.organization.id,
+        reference=reference,
+    )
+    return PaymentOut.model_validate(payment)
 
 
 @router.post("/credits/consume", response_model=CreditBalanceOut)
@@ -96,3 +143,17 @@ def payment_provider_status(
     provider = get_payment_provider()
     name = provider.__class__.__name__
     return {"provider": name}
+
+
+@router.post("/credits/packs/{pack_code}/purchase", response_model=PackPurchaseOut)
+def purchase_credit_pack(
+    pack_code: str,
+    ctx: Annotated[OrgContext, Depends(require_permission(Permission.BILLING_MANAGE))],
+) -> PackPurchaseOut:
+    result = service.purchase_credit_pack(
+        ctx.db,
+        organization_id=ctx.organization.id,
+        pack_code=pack_code,
+        user_id=ctx.user.id,
+    )
+    return PackPurchaseOut.model_validate(result)

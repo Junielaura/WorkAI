@@ -28,16 +28,15 @@ production.
 
 ## Facturation et paiements
 
-- Les offres, abonnements, quotas et crédits sont **persistés et appliqués**.
-- Une **abstraction de fournisseur de paiement** est définie dans
-  `app/modules/billing/payment_provider.py` avec `MockProvider` (défaut) et `StripeProvider`
-  (via `BILLING_PROVIDER=stripe`). Le provider Stripe implémente client, abonnement, annulation
-  et récupération, configuré par `STRIPE_SECRET_KEY` et `STRIPE_PRICE_*`.
-- **Pas encore branché** : le changement d'offre (`/billing/change-plan`) ne déclenche pas encore
-  d'appel Stripe automatique ; pas de page de paiement/checkout, pas de webhook de paiement, pas
-  de facture fiscale, pas de prélèvement automatique.
-- Le changement d'offre reste une opération administrative en base, sans encaissement.
-- Les crédits sont un compteur applicatif, pas une monnaie remboursable.
+- Les offres, abonnements, quotas, crédits, paiements et factures applicatives sont persistés.
+- `MockProvider` est le fournisseur par défaut pour le développement. Il marque immédiatement le
+  paiement comme réussi sans encaissement; il ne doit pas être présenté comme un paiement réel.
+- `StripeProvider` prend en charge Checkout pour les changements d'offre et achats de crédits,
+  ainsi que la vérification de signature des webhooks. Il nécessite `BILLING_PROVIDER=stripe`,
+  `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` et les prix Stripe configurés pour les offres.
+- Il n'y a pas de facture fiscale conforme, de prélèvement géré hors du flux Checkout, ni
+  d'intégration d'un autre prestataire ou du mobile money. Les crédits sont un compteur
+  applicatif, pas une monnaie remboursable.
 
 ## Workflows et automatisation
 
@@ -46,10 +45,11 @@ production.
   (webhook entrant, message, changement de statut).
 - Types d'étape limités : création de tâche, notification, no-op.
 - Pas de branchement conditionnel, boucle, approbation multi-niveaux ni compensation.
-- Les connecteurs `http`/`webhook` peuvent être **exécutés à la demande** via
-  `POST /api/v1/connectors/{id}/test`, protégé par une garde SSRF (schéma http/https, blocage
-  des réseaux privés/loopback sauf `CONNECTOR_ALLOWED_HOSTS`). Aucun appel sortant automatique
-  n'est déclenché à la création d'un connecteur.
+- Les connecteurs `http`/`webhook` peuvent être **testés à la demande** via
+  `POST /api/v1/connectors/{id}/test`, avec garde SSRF (schéma http/https, blocage des réseaux
+  privés/loopback sauf `CONNECTOR_ALLOWED_HOSTS`). Aucun appel sortant automatique n'est déclenché
+  à la création d'un connecteur. Les flux OAuth et le chiffrement des secrets de connecteur ne
+  sont pas implémentés.
 - L'idempotence est garantie par clé fournie ; les exécutions planifiées utilisent une clé
   horaire pour éviter les doublons.
 
@@ -77,10 +77,18 @@ production.
 - Pas de réactions emoji, mentions, temps réel, notifications push ni e-mail.
 - Pas d'invitation par e-mail : l'ajout de membre exige un compte existant.
 
+## Marketplace
+
+- Les annonces et installations sont persistées. Les annonces suivent un cycle de soumission et
+  de modération par un administrateur plateforme avant publication.
+- Le Marketplace ne propose pas encore de paiement, de licence automatisée ni de statistiques
+  commerciales pour les annonces.
+
 ## Voix et accessibilité
 
-- La dictée utilise la **Web Speech API** du navigateur : support variable, généralement
-  Chrome/Edge, dépendant de la langue et du réseau du navigateur.
+- La dictée et la lecture à voix haute utilisent les API vocales du navigateur. Le support varie
+  selon le navigateur, la langue et la disponibilité des voix installées; aucune transcription
+  ni synthèse vocale côté serveur n'est fournie.
 - Les graphiques sont des SVG maison interactifs ; pas de bibliothèque de charts avancée.
 - L'accessibilité clavier est prise en charge sur les contrôles principaux, sans audit WCAG formel.
 

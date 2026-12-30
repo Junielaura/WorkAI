@@ -117,6 +117,9 @@ def create_dashboard(
     title: str,
     description: str | None,
 ) -> Dashboard:
+    from app.modules.billing import quotas
+
+    quotas.check_quota(db, organization_id, "dashboards", 1)
     clean_title = title.strip()[:255] or "Tableau de bord"
     dashboard = Dashboard(
         organization_id=organization_id,
